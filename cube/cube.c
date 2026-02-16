@@ -553,6 +553,7 @@ struct demo {
     bool use_break;
     bool suppress_popups;
     bool force_errors;
+    bool borderless;
 
     VkDebugUtilsMessengerEXT dbg_messenger;
 
@@ -2803,13 +2804,21 @@ static void demo_create_window(struct demo *demo) {
     }
     // Create window with the registered class:
     RECT wr = {0, 0, demo->width, demo->height};
-    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+
+    DWORD style;
+    if (demo->borderless) {
+        // borderless, still visible; no caption, no resize border, no sysmenu
+        style = WS_POPUP | WS_VISIBLE;
+    } else {
+        style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_SYSMENU;
+        AdjustWindowRect(&wr, style & ~WS_VISIBLE, FALSE);
+    }
+
     demo->window = CreateWindowEx(0,
                                   demo->name,            // class name
                                   demo->name,            // app name
-                                  WS_OVERLAPPEDWINDOW |  // window style
-                                      WS_VISIBLE | WS_SYSMENU,
-                                  100, 100,            // x/y coords
+                                  style,                 // window style
+                                  0, 0,                // x/y coords
                                   wr.right - wr.left,  // width
                                   wr.bottom - wr.top,  // height
                                   NULL,                // handle to parent
@@ -4705,6 +4714,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
     demo->gpu_number = -1;
     demo->width = 500;
     demo->height = 500;
+    demo->borderless = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--use_staging") == 0) {
@@ -4757,6 +4767,10 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         }
         if (strcmp(argv[i], "--suppress_popups") == 0) {
             demo->suppress_popups = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--borderless") == 0) {
+            demo->borderless = true;
             continue;
         }
         if (strcmp(argv[i], "--display_timing") == 0) {
@@ -4863,6 +4877,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--gpu_number <index of physical device>]\n"
             "\t[--present_mode <present mode enum>]\n"
             "\t[--width <width>] [--height <height>]\n"
+            "\t[--borderless]\n"
             "\t[--force_errors]\n"
             "\t[--wsi <%s>]\n"
             "\t<present_mode_enum>\n"
