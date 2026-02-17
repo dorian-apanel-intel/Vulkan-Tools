@@ -392,6 +392,7 @@ typedef struct {
     VkSemaphore image_acquired_semaphore;
     VkCommandBuffer cmd;
     VkCommandBuffer graphics_to_present_cmd;
+    VkCommandBuffer stupid_transition_cmd;
     VkBuffer uniform_buffer;
     VkDeviceMemory uniform_memory;
     void *uniform_memory_ptr;
@@ -554,6 +555,8 @@ struct demo {
     bool suppress_popups;
     bool force_errors;
     bool borderless;
+    bool stupid_transition;
+    bool test_shutdown_hang;
 
     VkDebugUtilsMessengerEXT dbg_messenger;
 
@@ -914,6 +917,12 @@ static void demo_draw_build_cmd(struct demo *demo, SubmissionResources *submissi
 
     err = vkResetCommandBuffer(submission_resource->cmd, 0 /* VK_COMMAND_BUFFER_RESET_FLAGS */);
     err = vkBeginCommandBuffer(submission_resource->cmd, &cmd_buf_info);
+
+    // Reset stupid transition command buffer alongside the drawing command buffer
+    if (demo->stupid_transition) {
+        err = vkResetCommandBuffer(submission_resource->stupid_transition_cmd, 0 /* VK_COMMAND_BUFFER_RESET_FLAGS */);
+        assert(!err);
+    }
 
     demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)submission_resource->cmd, "CubeDrawCommandBuf");
 
@@ -1341,6 +1350,71 @@ static void demo_draw(struct demo *demo) {
     demo->current_submission_index += 1;
     demo->current_submission_index %= FRAME_LAG;
     demo->first_swapchain_frame = false;
+
+    // Perform stupid transition: PRESENT_SRC -> COLOR_ATTACHMENT -> PRESENT_SRC if requested
+    if (demo->stupid_transition && err == VK_SUCCESS) {
+        const VkCommandBufferBeginInfo cmd_begin_info = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = NULL,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = NULL,
+        };
+        VkResult begin_err = vkBeginCommandBuffer(current_submission.stupid_transition_cmd, &cmd_begin_info);
+        assert(!begin_err);
+
+        // First transition: PRESENT_SRC -> COLOR_ATTACHMENT_OPTIMAL
+        VkImageMemoryBarrier barrier1 = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = NULL,
+            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = current_swapchain_resource.image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+
+        vkCmdPipelineBarrier(current_submission.stupid_transition_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &barrier1);
+
+        // Second transition: COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
+        VkImageMemoryBarrier barrier2 = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .pNext = NULL,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = current_swapchain_resource.image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+
+        vkCmdPipelineBarrier(current_submission.stupid_transition_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &barrier2);
+
+        VkResult end_err = vkEndCommandBuffer(current_submission.stupid_transition_cmd);
+        assert(!end_err);
+
+        VkSubmitInfo transition_submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = NULL,
+            .waitSemaphoreCount = 0,
+            .pWaitSemaphores = NULL,
+            .pWaitDstStageMask = NULL,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &current_submission.stupid_transition_cmd,
+            .signalSemaphoreCount = 0,
+            .pSignalSemaphores = NULL,
+        };
+
+        VkQueue transition_queue = demo->separate_present_queue ? demo->present_queue : demo->graphics_queue;
+        VkResult submit_err = vkQueueSubmit(transition_queue, 1, &transition_submit, VK_NULL_HANDLE);
+        assert(!submit_err);
+    }
 
     if (err == VK_ERROR_OUT_OF_DATE_KHR) {
         // demo->swapchain is out of date (e.g. the window was resized) and
@@ -2534,6 +2608,24 @@ static void demo_prepare(struct demo *demo) {
         }
     }
 
+    // Allocate stupid transition command buffers if enabled
+    if (demo->stupid_transition) {
+        VkCommandPool transition_pool = demo->separate_present_queue ? demo->present_cmd_pool : demo->cmd_pool;
+        const VkCommandBufferAllocateInfo transition_cmd_info = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .pNext = NULL,
+            .commandPool = transition_pool,
+            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1,
+        };
+        for (uint32_t i = 0; i < FRAME_LAG; i++) {
+            err = vkAllocateCommandBuffers(demo->device, &transition_cmd_info, &demo->submission_resources[i].stupid_transition_cmd);
+            assert(!err);
+            demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)demo->submission_resources[i].stupid_transition_cmd,
+                             "StupidTransition(%u)", i);
+        }
+    }
+
     demo_prepare_descriptor_pool(demo);
     demo_prepare_descriptor_set(demo);
 
@@ -2580,7 +2672,101 @@ static void demo_cleanup(struct demo *demo) {
             vkFreeMemory(demo->device, demo->textures[i].mem, NULL);
             vkDestroySampler(demo->device, demo->textures[i].sampler, NULL);
         }
-        vkDestroySwapchainKHR(demo->device, demo->swapchain, NULL);
+
+        // Test shutdown hang: acquire image with fence and semaphore, destroy swapchain, then wait
+        if (demo->test_shutdown_hang && demo->swapchain != VK_NULL_HANDLE) {
+            VkResult err;
+
+            // Create fence for the test
+            VkFenceCreateInfo fence_info = {
+                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                .pNext = NULL,
+                .flags = 0,
+            };
+            VkFence test_fence;
+            err = vkCreateFence(demo->device, &fence_info, NULL, &test_fence);
+            assert(!err);
+
+            // Create semaphore for the test
+            VkSemaphoreCreateInfo semaphore_info = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = NULL,
+                .flags = 0,
+            };
+            VkSemaphore test_semaphore;
+            err = vkCreateSemaphore(demo->device, &semaphore_info, NULL, &test_semaphore);
+            assert(!err);
+
+            // Create another fence for the semaphore wait operation
+            VkFence semaphore_wait_fence;
+            err = vkCreateFence(demo->device, &fence_info, NULL, &semaphore_wait_fence);
+            assert(!err);
+
+            // Acquire next image with both fence and semaphore
+            uint32_t image_index;
+            err = vkAcquireNextImageKHR(demo->device, demo->swapchain, UINT64_MAX,
+                                        test_semaphore, test_fence, &image_index);
+
+            // Destroy swapchain immediately after acquire
+            vkDestroySwapchainKHR(demo->device, demo->swapchain, NULL);
+            demo->swapchain = VK_NULL_HANDLE;
+
+            // Now try to wait on fence and semaphore - this will hang if driver doesn't handle it properly
+            if (err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR) {
+                printf("Testing shutdown hang: acquired image %u, swapchain destroyed\n", image_index);
+                fflush(stdout);
+
+                printf("Waiting on fence from vkAcquireNextImageKHR...\n");
+                fflush(stdout);
+                err = vkWaitForFences(demo->device, 1, &test_fence, VK_TRUE, UINT64_MAX);
+                if (err != VK_SUCCESS) {
+                    printf("vkWaitForFences returned: %d\n", err);
+                } else {
+                    printf("Fence wait completed\n");
+                }
+                fflush(stdout);
+
+                // Wait on semaphore by submitting an empty queue operation
+                printf("Waiting on semaphore from vkAcquireNextImageKHR via queue submit...\n");
+                fflush(stdout);
+
+                VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                VkSubmitInfo submit_info = {
+                    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    .pNext = NULL,
+                    .waitSemaphoreCount = 1,
+                    .pWaitSemaphores = &test_semaphore,
+                    .pWaitDstStageMask = &wait_stage,
+                    .commandBufferCount = 0,
+                    .pCommandBuffers = NULL,
+                    .signalSemaphoreCount = 0,
+                    .pSignalSemaphores = NULL,
+                };
+
+                err = vkQueueSubmit(demo->graphics_queue, 1, &submit_info, semaphore_wait_fence);
+                if (err != VK_SUCCESS) {
+                    printf("vkQueueSubmit (semaphore wait) returned: %d\n", err);
+                } else {
+                    printf("vkQueueSubmit succeeded, waiting on fence...\n");
+                    fflush(stdout);
+                    err = vkWaitForFences(demo->device, 1, &semaphore_wait_fence, VK_TRUE, UINT64_MAX);
+                    if (err != VK_SUCCESS) {
+                        printf("vkWaitForFences (semaphore wait) returned: %d\n", err);
+                    } else {
+                        printf("Semaphore wait completed (should have hung if driver bug present)\n");
+                    }
+                }
+                fflush(stdout);
+            } else {
+                printf("vkAcquireNextImageKHR failed with error: %d\n", err);
+            }
+
+            vkDestroyFence(demo->device, semaphore_wait_fence, NULL);
+            vkDestroySemaphore(demo->device, test_semaphore, NULL);
+            vkDestroyFence(demo->device, test_fence, NULL);
+        } else {
+            vkDestroySwapchainKHR(demo->device, demo->swapchain, NULL);
+        }
 
         vkDestroyImageView(demo->device, demo->depth.view, NULL);
         vkDestroyImage(demo->device, demo->depth.image, NULL);
@@ -4715,6 +4901,8 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
     demo->width = 500;
     demo->height = 500;
     demo->borderless = false;
+    demo->stupid_transition = false;
+    demo->test_shutdown_hang = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--use_staging") == 0) {
@@ -4789,6 +4977,14 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         }
         if (strcmp(argv[i], "--force_errors") == 0) {
             demo->force_errors = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--stupid_transition") == 0) {
+            demo->stupid_transition = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--test_shutdown_hang") == 0) {
+            demo->test_shutdown_hang = true;
             continue;
         }
         if ((strcmp(argv[i], "--wsi") == 0) && (i < argc - 1)) {
@@ -4879,6 +5075,8 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--width <width>] [--height <height>]\n"
             "\t[--borderless]\n"
             "\t[--force_errors]\n"
+            "\t[--stupid_transition]\n"
+            "\t[--test_shutdown_hang]\n"
             "\t[--wsi <%s>]\n"
             "\t<present_mode_enum>\n"
             "\t\tVK_PRESENT_MODE_IMMEDIATE_KHR = %d\n"
