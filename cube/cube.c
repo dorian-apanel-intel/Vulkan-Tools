@@ -484,6 +484,10 @@ struct PerSwapchain {
     uint32_t draw_op_state; /* 0=wait_fence 1=acquire 2=submit 3=present */
     uint32_t pending_swapchain_image_index; /* saved between acquire and present states */
     uint32_t index;         /* 0 .. swapchain_count-1 */
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+    bool auto_pos;   /* true = window_x/window_y set by auto-layout */
+    int  window_x, window_y;
+#endif
 
     struct demo *demo;      /* back-pointer to shared state */
 };
@@ -3035,6 +3039,61 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     return (DefWindowProc(hWnd, uMsg, wParam, lParam));
 }
 
+#define MAX_MONITORS 16
+static RECT  s_monitor_rects[MAX_MONITORS];
+static int   s_monitor_count = 0;
+
+static BOOL CALLBACK demo_enum_monitor_proc(HMONITOR hMon, HDC hDC, LPRECT lpRect, LPARAM lParam) {
+    (void)hMon; (void)hDC; (void)lParam;
+    if (s_monitor_count < MAX_MONITORS) s_monitor_rects[s_monitor_count++] = *lpRect;
+    return TRUE;
+}
+
+// Divide monitors equally among swapchains (column-wise per monitor).
+// Called when c and --width 0 (or --height 0).
+static void demo_compute_auto_layout(struct demo *demo) {
+    s_monitor_count = 0;
+    EnumDisplayMonitors(NULL, NULL, demo_enum_monitor_proc, 0);
+    if (s_monitor_count == 0) return;
+
+    // Sort monitors left-to-right, top-to-bottom
+    for (int i = 1; i < s_monitor_count; i++) {
+        RECT key = s_monitor_rects[i];
+        int j = i - 1;
+        while (j >= 0 && (s_monitor_rects[j].left > key.left ||
+                          (s_monitor_rects[j].left == key.left && s_monitor_rects[j].top > key.top))) {
+            s_monitor_rects[j + 1] = s_monitor_rects[j];
+            j--;
+        }
+        s_monitor_rects[j + 1] = key;
+    }
+
+    int N = s_monitor_count;
+    uint32_t M = demo->swapchain_count / (uint32_t)N;  // base columns per monitor
+    uint32_t R = demo->swapchain_count % (uint32_t)N;  // first R monitors get one extra
+
+    uint32_t sc_idx = 0;
+    for (int m = 0; m < N && sc_idx < demo->swapchain_count; m++) {
+        uint32_t slots = M + ((uint32_t)m < R ? 1u : 0u);
+        if (slots == 0) continue;
+
+        RECT mr = s_monitor_rects[m];
+        int mon_width  = mr.right  - mr.left;
+        int mon_height = mr.bottom - mr.top;
+        int slot_width = mon_width / (int)slots;
+
+        for (uint32_t s = 0; s < slots && sc_idx < demo->swapchain_count; s++, sc_idx++) {
+            PerSwapchain *sc = &demo->swapchains[sc_idx];
+            sc->auto_pos = true;
+            sc->window_x = mr.left + (int)s * slot_width;
+            sc->window_y = mr.top;
+            // Last slot on this monitor absorbs rounding remainder
+            sc->width    = (s == slots - 1) ? (mr.right - sc->window_x) : slot_width;
+            sc->height   = mon_height;
+        }
+    }
+}
+
 static void demo_create_window(struct demo *demo, PerSwapchain *sc) {
     // Register the window class only once (on first call)
     static bool class_registered = false;
@@ -3075,16 +3134,18 @@ static void demo_create_window(struct demo *demo, PerSwapchain *sc) {
         AdjustWindowRect(&wr, style & ~WS_VISIBLE, FALSE);
     }
 
-    int win_width = wr.right - wr.left;
-    int x_pos = sc->index * win_width;
+    int win_width  = wr.right  - wr.left;
+    int win_height = wr.bottom - wr.top;
+    int x_pos = sc->auto_pos ? sc->window_x : sc->index * win_width;
+    int y_pos = sc->auto_pos ? sc->window_y : 0;
 
     sc->window = CreateWindowEx(0,
                                 demo->name,    // class name
                                 sc->name,      // window title (unique per swapchain)
                                 style,         // window style
-                                x_pos, 0,      // x offset by index, y=0
+                                x_pos, y_pos,  // position
                                 win_width,     // width
-                                wr.bottom - wr.top,  // height
+                                win_height,    // height
                                 NULL,          // handle to parent
                                 NULL,          // handle to menu
                                 demo->connection,    // hInstance
@@ -3097,6 +3158,12 @@ static void demo_create_window(struct demo *demo, PerSwapchain *sc) {
     }
     // Store per-swapchain pointer in window user data for WndProc retrieval
     SetWindowLongPtr(sc->window, GWLP_USERDATA, (LONG_PTR)sc);
+
+    // Auto-layout windows must be topmost to cover the taskbar
+    if (sc->auto_pos) {
+        SetWindowPos(sc->window, HWND_TOPMOST, sc->window_x, sc->window_y,
+                     sc->width, sc->height, SWP_SHOWWINDOW);
+    }
 
     // Window client area size must be at least 1 pixel high, to prevent crash.
     demo->minsize.x = GetSystemMetrics(SM_CXMINTRACK);
@@ -5019,22 +5086,22 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         }
         if (strcmp(argv[i], "--width") == 0) {
             if (i < argc - 1 && sscanf(argv[i + 1], "%d", &demo->width) == 1) {
-                if (demo->width > 0) {
+                if (demo->width >= 0) {
                     i++;
                     continue;
                 } else {
-                    ERR_EXIT("The --width parameter must be greater than 0", "User Error");
+                    ERR_EXIT("The --width parameter must be >= 0", "User Error");
                 }
             }
             ERR_EXIT("The --width parameter must be followed by a number", "User Error");
         }
         if (strcmp(argv[i], "--height") == 0) {
             if (i < argc - 1 && sscanf(argv[i + 1], "%d", &demo->height) == 1) {
-                if (demo->height > 0) {
+                if (demo->height >= 0) {
                     i++;
                     continue;
                 } else {
-                    ERR_EXIT("The --height parameter must be greater than 0", "User Error");
+                    ERR_EXIT("The --height parameter must be >= 0", "User Error");
                 }
             }
             ERR_EXIT("The --height parameter must be followed by a number", "User Error");
@@ -5171,7 +5238,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--incremental_present] [--display_timing]\n"
             "\t[--gpu_number <index of physical device>]\n"
             "\t[--present_mode <present mode enum>]\n"
-            "\t[--width <width>] [--height <height>]\n"
+            "\t[--width <width>] [--height <height>]  (0 with --borderless = auto-layout across monitors)\n"
             "\t[--borderless]\n"
             "\t[--force_errors]\n"
             "\t[--stupid_transition]\n"
@@ -5233,6 +5300,9 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         demo->swapchains[i].ops_per_turn = nth_prime(i);  // default: 2, 3, 5, 7, 11, ...
         demo->swapchains[i].draw_op_state = 0;
         demo->swapchains[i].pending_swapchain_image_index = 0;
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+        demo->swapchains[i].auto_pos = false;
+#endif
     }
 
     // Override ops_per_turn with --swapchain_ops if provided
@@ -5303,6 +5373,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
 
     demo.connection = hInstance;
     strncpy(demo.name, "Vulkan Cube", APP_NAME_STR_LEN);
+
+    // Auto-layout: when borderless with no explicit size, tile swapchains across monitors
+    if (demo.borderless && (demo.width == 0 || demo.height == 0)) {
+        demo_compute_auto_layout(&demo);
+    }
 
     // Create all windows
     for (uint32_t i = 0; i < demo.swapchain_count; i++) {
