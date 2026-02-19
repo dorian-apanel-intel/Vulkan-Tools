@@ -75,6 +75,7 @@
 #define FRAME_LAG 2
 // Need to know how big of a buffer of swapchain images, image views, and semaphores are needed
 #define MAX_SWAPCHAIN_IMAGE_COUNT 8
+#define MAX_SWAPCHAIN_COUNT 8
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
@@ -407,12 +408,89 @@ typedef struct {
     VkSemaphore image_ownership_semaphore;
 } SwapchainImageResources;
 
+/* Forward declaration so PerSwapchain can hold a back-pointer. */
+struct demo;
+
+static bool is_prime(uint32_t n) {
+    if (n < 2) return false;
+    for (uint32_t i = 2; (uint32_t)(i * i) <= n; i++)
+        if (n % i == 0) return false;
+    return true;
+}
+
+/* 0-indexed: nth_prime(0)=2, nth_prime(1)=3, nth_prime(2)=5, … */
+static uint32_t nth_prime(uint32_t n) {
+    uint32_t count = 0, candidate = 2;
+    while (true) {
+        if (is_prime(candidate)) {
+            if (count == n) return candidate;
+            count++;
+        }
+        candidate++;
+    }
+}
+
+typedef struct PerSwapchain PerSwapchain;
+struct PerSwapchain {
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+    HWND window;
+    char name[APP_NAME_STR_LEN];
+#endif
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    SwapchainImageResources swapchain_resources[MAX_SWAPCHAIN_IMAGE_COUNT];
+    uint32_t swapchainImageCount;
+    VkFormat format;
+    VkColorSpaceKHR color_space;
+    VkPresentModeKHR presentMode;
+    int width, height;
+    bool first_swapchain_frame;
+
+    SubmissionResources submission_resources[FRAME_LAG];
+    uint32_t current_submission_index;
+
+    VkCommandPool cmd_pool;
+    VkCommandPool present_cmd_pool;
+
+    struct {
+        VkFormat format;
+        VkImage image;
+        VkMemoryAllocateInfo mem_alloc;
+        VkDeviceMemory mem;
+        VkImageView view;
+    } depth;
+
+    bool swapchain_ready;
+    bool is_minimized;
+    bool quit;
+    int32_t curFrame;
+    int32_t frameCount;
+
+    float spin_angle;
+    float spin_increment;
+    mat4x4 model_matrix;
+
+    /* VK_GOOGLE_display_timing per-swapchain state */
+    bool syncd_with_actual_presents;
+    uint64_t refresh_duration;
+    uint64_t refresh_duration_multiplier;
+    uint64_t target_IPD;
+    uint64_t prev_desired_present_time;
+    uint32_t next_present_id;
+    uint32_t last_early_id;
+    uint32_t last_late_id;
+
+    uint32_t ops_per_turn;  /* API ops before yielding turn to next swapchain */
+    uint32_t index;         /* 0 .. swapchain_count-1 */
+
+    struct demo *demo;      /* back-pointer to shared state */
+};
+
 struct demo {
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
 #define APP_NAME_STR_LEN 80
     HINSTANCE connection;         // hInstance - Windows Instance
-    char name[APP_NAME_STR_LEN];  // Name to put on the window/icon
-    HWND window;                  // hWnd - window handle
+    char name[APP_NAME_STR_LEN];  // window-class name (shared by all windows)
     POINT minsize;                // minimum window size
 #endif
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
@@ -463,26 +541,14 @@ struct demo {
     screen_event_t screen_event;
 #endif
     WSI_PLATFORM wsi_platform;
-    VkSurfaceKHR surface;
     bool initialized;
-    bool swapchain_ready;
-    bool is_minimized;
     bool use_staging_buffer;
     bool separate_present_queue;
     bool invalid_gpu_selection;
     int32_t gpu_number;
 
     bool VK_KHR_incremental_present_enabled;
-
     bool VK_GOOGLE_display_timing_enabled;
-    bool syncd_with_actual_presents;
-    uint64_t refresh_duration;
-    uint64_t refresh_duration_multiplier;
-    uint64_t target_IPD;  // image present duration (inverse of frame rate)
-    uint64_t prev_desired_present_time;
-    uint32_t next_present_id;
-    uint32_t last_early_id;  // 0 if no early images
-    uint32_t last_late_id;   // 0 if no late images
 
     VkInstance inst;
     VkPhysicalDevice gpu;
@@ -494,40 +560,27 @@ struct demo {
     VkPhysicalDeviceProperties gpu_props;
     VkQueueFamilyProperties *queue_props;
     VkPhysicalDeviceMemoryProperties memory_properties;
-    SubmissionResources submission_resources[FRAME_LAG];
-    uint32_t current_submission_index;
 
     uint32_t enabled_extension_count;
     uint32_t enabled_layer_count;
     char *extension_names[64];
     char *enabled_layers[64];
 
-    int width, height;
-    VkFormat format;
+    int width, height;          // default window size for new swapchains
+    VkFormat format;            // shared swapchain image format (used by render pass)
     VkColorSpaceKHR color_space;
+    VkPresentModeKHR presentMode;  // default, copied to each PerSwapchain
 
-    uint32_t swapchainImageCount;
-    VkSwapchainKHR swapchain;
-    SwapchainImageResources swapchain_resources[MAX_SWAPCHAIN_IMAGE_COUNT];
-    VkPresentModeKHR presentMode;
-    bool first_swapchain_frame;
-
-    VkCommandPool cmd_pool;
-    VkCommandPool present_cmd_pool;
+    VkCommandPool cmd_pool;     // init-only command pool
+    VkCommandBuffer cmd;        // init command buffer
 
     struct {
-        VkFormat format;
-
-        VkImage image;
-        VkMemoryAllocateInfo mem_alloc;
-        VkDeviceMemory mem;
-        VkImageView view;
+        VkFormat format;        // depth format used by render pass (VK_FORMAT_D16_UNORM)
     } depth;
 
     struct texture_object textures[DEMO_TEXTURE_COUNT];
     struct texture_object staging_texture;
 
-    VkCommandBuffer cmd;  // Buffer for initialization commands
     VkPipelineLayout pipeline_layout;
     VkDescriptorSetLayout desc_layout;
     VkPipelineCache pipelineCache;
@@ -536,10 +589,8 @@ struct demo {
 
     mat4x4 projection_matrix;
     mat4x4 view_matrix;
-    mat4x4 model_matrix;
+    mat4x4 model_matrix;   // initial pose; per-sc rotation accumulated in sc->model_matrix
 
-    float spin_angle;
-    float spin_increment;
     bool pause;
 
     VkShaderModule vert_shader_module;
@@ -547,8 +598,7 @@ struct demo {
 
     VkDescriptorPool desc_pool;
 
-    bool quit;
-    int32_t curFrame;
+    bool quit;              // global quit flag (any swapchain can set this)
     int32_t frameCount;
     bool validate;
     bool use_break;
@@ -561,6 +611,12 @@ struct demo {
     VkDebugUtilsMessengerEXT dbg_messenger;
 
     uint32_t queue_family_count;
+
+    /* ---- Multi-swapchain ---- */
+    PerSwapchain swapchains[MAX_SWAPCHAIN_COUNT];
+    uint32_t swapchain_count;   // default 1
+    char *swapchain_ops_str;    // raw --swapchain_ops string (temp, freed after init)
+
 };
 
 VKAPI_ATTR VkBool32 VKAPI_CALL debug_messenger_callback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
@@ -714,9 +770,9 @@ bool CanPresentEarlier(uint64_t earliest, uint64_t actual, uint64_t margin, uint
 }
 
 // Forward declarations:
-static void demo_resize(struct demo *demo);
-
-static void demo_create_surface(struct demo *demo);
+static void demo_resize(struct demo *demo, PerSwapchain *sc);
+static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc);
+static void demo_create_surface(struct demo *demo, PerSwapchain *sc);
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DECORATE_PRINTF(_fmt_argnum, _first_param_num) __attribute__((format(printf, _fmt_argnum, _first_param_num)))
@@ -889,7 +945,7 @@ static void demo_set_image_layout(struct demo *demo, VkImage image, VkImageAspec
     vkCmdPipelineBarrier(demo->cmd, src_stages, dest_stages, 0, 0, NULL, 0, NULL, 1, pmemory_barrier);
 }
 
-static void demo_draw_build_cmd(struct demo *demo, SubmissionResources *submission_resource,
+static void demo_draw_build_cmd(struct demo *demo, PerSwapchain *sc, SubmissionResources *submission_resource,
                                 SwapchainImageResources *swapchain_resource) {
     const VkCommandBufferBeginInfo cmd_buf_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -908,8 +964,8 @@ static void demo_draw_build_cmd(struct demo *demo, SubmissionResources *submissi
         .framebuffer = swapchain_resource->framebuffer,
         .renderArea.offset.x = 0,
         .renderArea.offset.y = 0,
-        .renderArea.extent.width = demo->width,
-        .renderArea.extent.height = demo->height,
+        .renderArea.extent.width = sc->width,
+        .renderArea.extent.height = sc->height,
         .clearValueCount = 2,
         .pClearValues = clear_values,
     };
@@ -941,12 +997,12 @@ static void demo_draw_build_cmd(struct demo *demo, SubmissionResources *submissi
     VkViewport viewport;
     memset(&viewport, 0, sizeof(viewport));
     float viewport_dimension;
-    if (demo->width < demo->height) {
-        viewport_dimension = (float)demo->width;
-        viewport.y = (demo->height - demo->width) / 2.0f;
+    if (sc->width < sc->height) {
+        viewport_dimension = (float)sc->width;
+        viewport.y = (sc->height - sc->width) / 2.0f;
     } else {
-        viewport_dimension = (float)demo->height;
-        viewport.x = (demo->width - demo->height) / 2.0f;
+        viewport_dimension = (float)sc->height;
+        viewport.x = (sc->width - sc->height) / 2.0f;
     }
     viewport.height = viewport_dimension;
     viewport.width = viewport_dimension;
@@ -956,8 +1012,8 @@ static void demo_draw_build_cmd(struct demo *demo, SubmissionResources *submissi
 
     VkRect2D scissor;
     memset(&scissor, 0, sizeof(scissor));
-    scissor.extent.width = demo->width;
-    scissor.extent.height = demo->height;
+    scissor.extent.width = sc->width;
+    scissor.extent.height = sc->height;
     scissor.offset.x = 0;
     scissor.offset.y = 0;
     vkCmdSetScissor(submission_resource->cmd, 0, 1, &scissor);
@@ -997,8 +1053,9 @@ static void demo_draw_build_cmd(struct demo *demo, SubmissionResources *submissi
     assert(!err);
 }
 
-void demo_build_image_ownership_cmd(struct demo *demo, SubmissionResources *submission_resource,
+void demo_build_image_ownership_cmd(struct demo *demo, PerSwapchain *sc, SubmissionResources *submission_resource,
                                     SwapchainImageResources *swapchain_resource) {
+    (void)sc;
     VkResult U_ASSERT_ONLY err;
 
     err = vkResetCommandBuffer(submission_resource->graphics_to_present_cmd, 0 /* VK_COMMAND_BUFFER_RESET_FLAGS */);
@@ -1030,41 +1087,41 @@ void demo_build_image_ownership_cmd(struct demo *demo, SubmissionResources *subm
     assert(!err);
 }
 
-void demo_update_data_buffer(struct demo *demo, void *uniform_memory_ptr) {
+void demo_update_data_buffer(struct demo *demo, PerSwapchain *sc, void *uniform_memory_ptr) {
     mat4x4 MVP, Model, VP;
     int matrixSize = sizeof(MVP);
 
     mat4x4_mul(VP, demo->projection_matrix, demo->view_matrix);
 
-    // Rotate around the Y axis
-    mat4x4_dup(Model, demo->model_matrix);
-    mat4x4_rotate_Y(demo->model_matrix, Model, (float)degreesToRadians(demo->spin_angle));
-    mat4x4_orthonormalize(demo->model_matrix, demo->model_matrix);
-    mat4x4_mul(MVP, VP, demo->model_matrix);
+    // Rotate around the Y axis — each swapchain rotates independently
+    mat4x4_dup(Model, sc->model_matrix);
+    mat4x4_rotate_Y(sc->model_matrix, Model, (float)degreesToRadians(sc->spin_angle));
+    mat4x4_orthonormalize(sc->model_matrix, sc->model_matrix);
+    mat4x4_mul(MVP, VP, sc->model_matrix);
 
     memcpy(uniform_memory_ptr, (const void *)&MVP[0][0], matrixSize);
 }
 
-void DemoUpdateTargetIPD(struct demo *demo) {
+void DemoUpdateTargetIPD(struct demo *demo, PerSwapchain *sc) {
     // Look at what happened to previous presents, and make appropriate
     // adjustments in timing:
     VkResult U_ASSERT_ONLY err;
     VkPastPresentationTimingGOOGLE *past = NULL;
     uint32_t count = 0;
 
-    err = vkGetPastPresentationTimingGOOGLE(demo->device, demo->swapchain, &count, NULL);
+    err = vkGetPastPresentationTimingGOOGLE(demo->device, sc->swapchain, &count, NULL);
     assert(!err);
     if (count) {
         past = (VkPastPresentationTimingGOOGLE *)malloc(sizeof(VkPastPresentationTimingGOOGLE) * count);
         assert(past);
-        err = vkGetPastPresentationTimingGOOGLE(demo->device, demo->swapchain, &count, past);
+        err = vkGetPastPresentationTimingGOOGLE(demo->device, sc->swapchain, &count, past);
         assert(!err);
 
         bool early = false;
         bool late = false;
         bool calibrate_next = false;
         for (uint32_t i = 0; i < count; i++) {
-            if (!demo->syncd_with_actual_presents) {
+            if (!sc->syncd_with_actual_presents) {
                 // This is the first time that we've received an
                 // actualPresentTime for this swapchain.  In order to not
                 // perceive these early frames as "late", we need to sync-up
@@ -1074,57 +1131,57 @@ void DemoUpdateTargetIPD(struct demo *demo) {
 
                 // So that we don't suspect any pending presents as late,
                 // record them all as suspected-late presents:
-                demo->last_late_id = demo->next_present_id - 1;
-                demo->last_early_id = 0;
-                demo->syncd_with_actual_presents = true;
+                sc->last_late_id = sc->next_present_id - 1;
+                sc->last_early_id = 0;
+                sc->syncd_with_actual_presents = true;
                 break;
             } else if (CanPresentEarlier(past[i].earliestPresentTime, past[i].actualPresentTime, past[i].presentMargin,
-                                         demo->refresh_duration)) {
+                                         sc->refresh_duration)) {
                 // This image could have been presented earlier.  We don't want
                 // to decrease the target_IPD until we've seen early presents
                 // for at least two seconds.
-                if (demo->last_early_id == past[i].presentID) {
+                if (sc->last_early_id == past[i].presentID) {
                     // We've now seen two seconds worth of early presents.
                     // Flag it as such, and reset the counter:
                     early = true;
-                    demo->last_early_id = 0;
-                } else if (demo->last_early_id == 0) {
+                    sc->last_early_id = 0;
+                } else if (sc->last_early_id == 0) {
                     // This is the first early present we've seen.
                     // Calculate the presentID for two seconds from now.
                     uint64_t lastEarlyTime = past[i].actualPresentTime + (2 * BILLION);
-                    uint32_t howManyPresents = (uint32_t)((lastEarlyTime - past[i].actualPresentTime) / demo->target_IPD);
-                    demo->last_early_id = past[i].presentID + howManyPresents;
+                    uint32_t howManyPresents = (uint32_t)((lastEarlyTime - past[i].actualPresentTime) / sc->target_IPD);
+                    sc->last_early_id = past[i].presentID + howManyPresents;
                 } else {
                     // We are in the midst of a set of early images,
                     // and so we won't do anything.
                 }
                 late = false;
-                demo->last_late_id = 0;
-            } else if (ActualTimeLate(past[i].desiredPresentTime, past[i].actualPresentTime, demo->refresh_duration)) {
+                sc->last_late_id = 0;
+            } else if (ActualTimeLate(past[i].desiredPresentTime, past[i].actualPresentTime, sc->refresh_duration)) {
                 // This image was presented after its desired time.  Since
                 // there's a delay between calling vkQueuePresentKHR and when
                 // we get the timing data, several presents may have been late.
                 // Thus, we need to threat all of the outstanding presents as
                 // being likely late, so that we only increase the target_IPD
                 // once for all of those presents.
-                if ((demo->last_late_id == 0) || (demo->last_late_id < past[i].presentID)) {
+                if ((sc->last_late_id == 0) || (sc->last_late_id < past[i].presentID)) {
                     late = true;
                     // Record the last suspected-late present:
-                    demo->last_late_id = demo->next_present_id - 1;
+                    sc->last_late_id = sc->next_present_id - 1;
                 } else {
                     // We are in the midst of a set of likely-late images,
                     // and so we won't do anything.
                 }
                 early = false;
-                demo->last_early_id = 0;
+                sc->last_early_id = 0;
             } else {
                 // Since this image was not presented early or late, reset
                 // any sets of early or late presentIDs:
                 early = false;
                 late = false;
                 calibrate_next = true;
-                demo->last_early_id = 0;
-                demo->last_late_id = 0;
+                sc->last_early_id = 0;
+                sc->last_late_id = 0;
             }
         }
 
@@ -1135,13 +1192,13 @@ void DemoUpdateTargetIPD(struct demo *demo) {
             //
             // TODO(ianelliott): Try to calculate a better target_IPD based
             // on the most recently-seen present (this is overly-simplistic).
-            demo->refresh_duration_multiplier--;
-            if (demo->refresh_duration_multiplier == 0) {
+            sc->refresh_duration_multiplier--;
+            if (sc->refresh_duration_multiplier == 0) {
                 // This should never happen, but in case it does, don't
                 // try to go faster.
-                demo->refresh_duration_multiplier = 1;
+                sc->refresh_duration_multiplier = 1;
             }
-            demo->target_IPD = demo->refresh_duration * demo->refresh_duration_multiplier;
+            sc->target_IPD = sc->refresh_duration * sc->refresh_duration_multiplier;
         }
         if (late) {
             // Since we found a new instance of a late present, we want to
@@ -1149,27 +1206,27 @@ void DemoUpdateTargetIPD(struct demo *demo) {
             //
             // TODO(ianelliott): Try to calculate a better target_IPD based
             // on the most recently-seen present (this is overly-simplistic).
-            demo->refresh_duration_multiplier++;
-            demo->target_IPD = demo->refresh_duration * demo->refresh_duration_multiplier;
+            sc->refresh_duration_multiplier++;
+            sc->target_IPD = sc->refresh_duration * sc->refresh_duration_multiplier;
         }
 
         if (calibrate_next) {
-            int64_t multiple = demo->next_present_id - past[count - 1].presentID - 1;
-            demo->prev_desired_present_time = (past[count - 1].actualPresentTime + (multiple * demo->target_IPD));
+            int64_t multiple = sc->next_present_id - past[count - 1].presentID - 1;
+            sc->prev_desired_present_time = (past[count - 1].actualPresentTime + (multiple * sc->target_IPD));
         }
         free(past);
     }
 }
 
-static void demo_draw(struct demo *demo) {
+static void demo_draw(struct demo *demo, PerSwapchain *sc) {
     // Don't draw if initialization isn't complete, if the swapchain became outdated, or if the window is minimized
-    if (!demo->initialized || !demo->swapchain_ready || demo->is_minimized) {
+    if (!demo->initialized || !sc->swapchain_ready || sc->is_minimized) {
         return;
     }
 
     VkResult U_ASSERT_ONLY err;
 
-    SubmissionResources current_submission = demo->submission_resources[demo->current_submission_index];
+    SubmissionResources current_submission = sc->submission_resources[sc->current_submission_index];
 
     // Ensure no more than FRAME_LAG renderings are outstanding
     vkWaitForFences(demo->device, 1, &current_submission.fence, VK_TRUE, UINT64_MAX);
@@ -1177,39 +1234,39 @@ static void demo_draw(struct demo *demo) {
     uint32_t current_swapchain_image_index;
     do {
         // Get the index of the next available swapchain image:
-        err = vkAcquireNextImageKHR(demo->device, demo->swapchain, UINT64_MAX, current_submission.image_acquired_semaphore,
+        err = vkAcquireNextImageKHR(demo->device, sc->swapchain, UINT64_MAX, current_submission.image_acquired_semaphore,
                                     VK_NULL_HANDLE, &current_swapchain_image_index);
 
         if (err == VK_ERROR_OUT_OF_DATE_KHR) {
-            // demo->swapchain is out of date (e.g. the window was resized) and
+            // sc->swapchain is out of date (e.g. the window was resized) and
             // must be recreated:
-            demo_resize(demo);
+            demo_resize(demo, sc);
         } else if (err == VK_SUBOPTIMAL_KHR) {
-            // demo->swapchain is not as optimal as it could be, but the platform's
+            // sc->swapchain is not as optimal as it could be, but the platform's
             // presentation engine will still present the image correctly.
             break;
         } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
-            vkDestroySurfaceKHR(demo->inst, demo->surface, NULL);
-            demo_create_surface(demo);
-            demo_resize(demo);
+            vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
+            demo_create_surface(demo, sc);
+            demo_resize(demo, sc);
         } else {
             assert(!err);
         }
 
         // Stop drawing if we resized but didn't successfully create a new swapchain.
-        if (!demo->swapchain_ready) {
+        if (!sc->swapchain_ready) {
             return;
         }
     } while (err != VK_SUCCESS);
 
-    SwapchainImageResources current_swapchain_resource = demo->swapchain_resources[current_swapchain_image_index];
+    SwapchainImageResources current_swapchain_resource = sc->swapchain_resources[current_swapchain_image_index];
 
-    demo_update_data_buffer(demo, current_submission.uniform_memory_ptr);
+    demo_update_data_buffer(demo, sc, current_submission.uniform_memory_ptr);
 
     if (demo->VK_GOOGLE_display_timing_enabled) {
         // Look at what happened to previous presents, and make appropriate
         // adjustments in timing:
-        DemoUpdateTargetIPD(demo);
+        DemoUpdateTargetIPD(demo, sc);
 
         // Note: a real application would position its geometry to that it's in
         // the correct locatoin for when the next image is presented.  It might
@@ -1218,10 +1275,10 @@ static void demo_draw(struct demo *demo) {
         // simple that it doesn't do either of those.
     }
 
-    demo_draw_build_cmd(demo, &current_submission, &current_swapchain_resource);
+    demo_draw_build_cmd(demo, sc, &current_submission, &current_swapchain_resource);
 
     if (demo->separate_present_queue) {
-        demo_build_image_ownership_cmd(demo, &current_submission, &current_swapchain_resource);
+        demo_build_image_ownership_cmd(demo, sc, &current_submission, &current_swapchain_resource);
     }
 
     // Only reset right before submitting so we can't deadlock on an un-signalled fence that has nothing submitted to it
@@ -1271,7 +1328,7 @@ static void demo_draw(struct demo *demo) {
         .pWaitSemaphores = (demo->separate_present_queue) ? &current_swapchain_resource.image_ownership_semaphore
                                                           : &current_swapchain_resource.draw_complete_semaphore,
         .swapchainCount = 1,
-        .pSwapchains = &demo->swapchain,
+        .pSwapchains = &sc->swapchain,
         .pImageIndices = &current_swapchain_image_index,
     };
 
@@ -1285,14 +1342,14 @@ static void demo_draw(struct demo *demo) {
         // work/power (by only copying the region in the hint).  The
         // implementation is free to ignore the hint though, and so we must
         // ensure that the entire image has the correctly-drawn content.
-        uint32_t eighthOfWidth = demo->width / 8;
-        uint32_t eighthOfHeight = demo->height / 8;
+        uint32_t eighthOfWidth = sc->width / 8;
+        uint32_t eighthOfHeight = sc->height / 8;
 
-        if (demo->first_swapchain_frame) {
+        if (sc->first_swapchain_frame) {
             rect.offset.x = 0;
             rect.offset.y = 0;
-            rect.extent.width = demo->width;
-            rect.extent.height = demo->height;
+            rect.extent.width = sc->width;
+            rect.extent.height = sc->height;
         } else {
             rect.offset.x = eighthOfWidth;
             rect.offset.y = eighthOfHeight;
@@ -1314,7 +1371,7 @@ static void demo_draw(struct demo *demo) {
     VkPresentTimesInfoGOOGLE present_time;
     VkPresentTimeGOOGLE ptime;
     if (demo->VK_GOOGLE_display_timing_enabled) {
-        if (demo->prev_desired_present_time == 0) {
+        if (sc->prev_desired_present_time == 0) {
             // This must be the first present for this swapchain.
             //
             // We don't know where we are relative to the presentation engine's
@@ -1328,13 +1385,13 @@ static void demo_draw(struct demo *demo) {
                 // desiredPresentTime:
                 ptime.desiredPresentTime = 0;
             } else {
-                ptime.desiredPresentTime = curtime + (demo->target_IPD >> 1);
+                ptime.desiredPresentTime = curtime + (sc->target_IPD >> 1);
             }
         } else {
-            ptime.desiredPresentTime = (demo->prev_desired_present_time + demo->target_IPD);
+            ptime.desiredPresentTime = (sc->prev_desired_present_time + sc->target_IPD);
         }
-        ptime.presentID = demo->next_present_id++;
-        demo->prev_desired_present_time = ptime.desiredPresentTime;
+        ptime.presentID = sc->next_present_id++;
+        sc->prev_desired_present_time = ptime.desiredPresentTime;
 
         present_time = (VkPresentTimesInfoGOOGLE){
             .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
@@ -1347,9 +1404,9 @@ static void demo_draw(struct demo *demo) {
     }
 
     err = vkQueuePresentKHR(demo->present_queue, &present);
-    demo->current_submission_index += 1;
-    demo->current_submission_index %= FRAME_LAG;
-    demo->first_swapchain_frame = false;
+    sc->current_submission_index += 1;
+    sc->current_submission_index %= FRAME_LAG;
+    sc->first_swapchain_frame = false;
 
     // Perform stupid transition: PRESENT_SRC -> COLOR_ATTACHMENT -> PRESENT_SRC if requested
     if (demo->stupid_transition && err == VK_SUCCESS) {
@@ -1417,36 +1474,36 @@ static void demo_draw(struct demo *demo) {
     }
 
     if (err == VK_ERROR_OUT_OF_DATE_KHR) {
-        // demo->swapchain is out of date (e.g. the window was resized) and
+        // sc->swapchain is out of date (e.g. the window was resized) and
         // must be recreated:
-        demo_resize(demo);
+        demo_resize(demo, sc);
     } else if (err == VK_SUBOPTIMAL_KHR) {
         // SUBOPTIMAL could be due to a resize
         VkSurfaceCapabilitiesKHR surfCapabilities;
-        err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, demo->surface, &surfCapabilities);
+        err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, sc->surface, &surfCapabilities);
         assert(!err);
-        if (surfCapabilities.currentExtent.width != (uint32_t)demo->width ||
-            surfCapabilities.currentExtent.height != (uint32_t)demo->height) {
-            demo_resize(demo);
+        if (surfCapabilities.currentExtent.width != (uint32_t)sc->width ||
+            surfCapabilities.currentExtent.height != (uint32_t)sc->height) {
+            demo_resize(demo, sc);
         }
     } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
-        vkDestroySurfaceKHR(demo->inst, demo->surface, NULL);
-        demo_create_surface(demo);
-        demo_resize(demo);
+        vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
+        demo_create_surface(demo, sc);
+        demo_resize(demo, sc);
     } else {
         assert(!err);
     }
 }
 
 // Forward decls for that demo_prepare_swapchain needs
-static void demo_prepare_depth(struct demo *demo);
-static void demo_prepare_framebuffers(struct demo *demo);
+static void demo_prepare_depth(struct demo *demo, PerSwapchain *sc);
+static void demo_prepare_framebuffers(struct demo *demo, PerSwapchain *sc);
 
 // Creates the swapchain, swapchain image views, depth buffer, framebuffers, and sempahores.
 // This function returns early if it fails to create a swapchain, setting swapchain_ready to false.
-static void demo_prepare_swapchain(struct demo *demo) {
+static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc) {
     VkResult U_ASSERT_ONLY err;
-    VkSwapchainKHR oldSwapchain = demo->swapchain;
+    VkSwapchainKHR oldSwapchain = sc->swapchain;
 
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR)
     if (demo->wsi_platform == WSI_PLATFORM_WAYLAND && !demo->xdg_surface_has_been_configured) {
@@ -1456,15 +1513,15 @@ static void demo_prepare_swapchain(struct demo *demo) {
 
     // Check the surface capabilities and formats
     VkSurfaceCapabilitiesKHR surfCapabilities;
-    err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, demo->surface, &surfCapabilities);
+    err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, sc->surface, &surfCapabilities);
     assert(!err);
 
     uint32_t presentModeCount;
-    err = vkGetPhysicalDeviceSurfacePresentModesKHR(demo->gpu, demo->surface, &presentModeCount, NULL);
+    err = vkGetPhysicalDeviceSurfacePresentModesKHR(demo->gpu, sc->surface, &presentModeCount, NULL);
     assert(!err);
     VkPresentModeKHR *presentModes = (VkPresentModeKHR *)malloc(presentModeCount * sizeof(VkPresentModeKHR));
     assert(presentModes);
-    err = vkGetPhysicalDeviceSurfacePresentModesKHR(demo->gpu, demo->surface, &presentModeCount, presentModes);
+    err = vkGetPhysicalDeviceSurfacePresentModesKHR(demo->gpu, sc->surface, &presentModeCount, presentModes);
     assert(!err);
 
     VkExtent2D swapchainExtent;
@@ -1473,8 +1530,8 @@ static void demo_prepare_swapchain(struct demo *demo) {
         // If the surface size is undefined, the size is set to the size
         // of the images requested, which must fit within the minimum and
         // maximum values.
-        swapchainExtent.width = demo->width;
-        swapchainExtent.height = demo->height;
+        swapchainExtent.width = sc->width;
+        swapchainExtent.height = sc->height;
 
         if (swapchainExtent.width < surfCapabilities.minImageExtent.width) {
             swapchainExtent.width = surfCapabilities.minImageExtent.width;
@@ -1490,15 +1547,15 @@ static void demo_prepare_swapchain(struct demo *demo) {
     } else {
         // If the surface size is defined, the swap chain size must match
         swapchainExtent = surfCapabilities.currentExtent;
-        demo->width = surfCapabilities.currentExtent.width;
-        demo->height = surfCapabilities.currentExtent.height;
+        sc->width = surfCapabilities.currentExtent.width;
+        sc->height = surfCapabilities.currentExtent.height;
     }
 
     if (surfCapabilities.maxImageExtent.width == 0 || surfCapabilities.maxImageExtent.height == 0) {
-        demo->is_minimized = true;
+        sc->is_minimized = true;
         return;
     } else {
-        demo->is_minimized = false;
+        sc->is_minimized = false;
     }
 
     // The FIFO present mode is guaranteed by the spec to be supported
@@ -1532,15 +1589,15 @@ static void demo_prepare_swapchain(struct demo *demo) {
     // the application wants the late image to be immediately displayed, even
     // though that may mean some tearing.
 
-    if (demo->presentMode != swapchainPresentMode) {
+    if (sc->presentMode != swapchainPresentMode) {
         for (size_t i = 0; i < presentModeCount; ++i) {
-            if (presentModes[i] == demo->presentMode) {
-                swapchainPresentMode = demo->presentMode;
+            if (presentModes[i] == sc->presentMode) {
+                swapchainPresentMode = sc->presentMode;
                 break;
             }
         }
     }
-    if (swapchainPresentMode != demo->presentMode) {
+    if (swapchainPresentMode != sc->presentMode) {
         ERR_EXIT("Present mode specified is not supported\n", "Present mode unsupported");
     }
 
@@ -1583,10 +1640,10 @@ static void demo_prepare_swapchain(struct demo *demo) {
     VkSwapchainCreateInfoKHR swapchain_ci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .pNext = NULL,
-        .surface = demo->surface,
+        .surface = sc->surface,
         .minImageCount = desiredNumOfSwapchainImages,
-        .imageFormat = demo->format,
-        .imageColorSpace = demo->color_space,
+        .imageFormat = sc->format,
+        .imageColorSpace = sc->color_space,
         .imageExtent =
             {
                 .width = swapchainExtent.width,
@@ -1604,7 +1661,7 @@ static void demo_prepare_swapchain(struct demo *demo) {
         .clipped = true,
     };
     uint32_t i;
-    err = vkCreateSwapchainKHR(demo->device, &swapchain_ci, NULL, &demo->swapchain);
+    err = vkCreateSwapchainKHR(demo->device, &swapchain_ci, NULL, &sc->swapchain);
     assert(!err);
 
     // If we just re-created an existing swapchain, we should destroy the old
@@ -1615,22 +1672,22 @@ static void demo_prepare_swapchain(struct demo *demo) {
         vkDestroySwapchainKHR(demo->device, oldSwapchain, NULL);
     }
 
-    err = vkGetSwapchainImagesKHR(demo->device, demo->swapchain, &demo->swapchainImageCount, NULL);
+    err = vkGetSwapchainImagesKHR(demo->device, sc->swapchain, &sc->swapchainImageCount, NULL);
     assert(!err);
 
-    VkImage *swapchainImages = (VkImage *)malloc(demo->swapchainImageCount * sizeof(VkImage));
+    VkImage *swapchainImages = (VkImage *)malloc(sc->swapchainImageCount * sizeof(VkImage));
     assert(swapchainImages);
-    err = vkGetSwapchainImagesKHR(demo->device, demo->swapchain, &demo->swapchainImageCount, swapchainImages);
+    err = vkGetSwapchainImagesKHR(demo->device, sc->swapchain, &sc->swapchainImageCount, swapchainImages);
     assert(!err);
 
-    for (i = 0; i < demo->swapchainImageCount; i++) {
+    for (i = 0; i < sc->swapchainImageCount; i++) {
         demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)swapchainImages[i], "SwapchainImage(%u)", i);
     }
-    for (i = 0; i < demo->swapchainImageCount; i++) {
+    for (i = 0; i < sc->swapchainImageCount; i++) {
         VkImageViewCreateInfo color_image_view = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .pNext = NULL,
-            .format = demo->format,
+            .format = sc->format,
             .components =
                 {
                     .r = VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -1644,13 +1701,13 @@ static void demo_prepare_swapchain(struct demo *demo) {
             .flags = 0,
         };
 
-        demo->swapchain_resources[i].image = swapchainImages[i];
+        sc->swapchain_resources[i].image = swapchainImages[i];
 
-        color_image_view.image = demo->swapchain_resources[i].image;
+        color_image_view.image = sc->swapchain_resources[i].image;
 
-        err = vkCreateImageView(demo->device, &color_image_view, NULL, &demo->swapchain_resources[i].view);
+        err = vkCreateImageView(demo->device, &color_image_view, NULL, &sc->swapchain_resources[i].view);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)demo->swapchain_resources[i].view, "SwapchainView(%u)", i);
+        demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)sc->swapchain_resources[i].view, "SwapchainView(%u)", i);
     }
 
     // Create semaphores to synchronize acquiring presentable buffers before
@@ -1660,33 +1717,33 @@ static void demo_prepare_swapchain(struct demo *demo) {
         .pNext = NULL,
         .flags = 0,
     };
-    for (i = 0; i < demo->swapchainImageCount; i++) {
-        err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL, &demo->swapchain_resources[i].draw_complete_semaphore);
+    for (i = 0; i < sc->swapchainImageCount; i++) {
+        err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL, &sc->swapchain_resources[i].draw_complete_semaphore);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)demo->swapchain_resources[i].draw_complete_semaphore,
+        demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)sc->swapchain_resources[i].draw_complete_semaphore,
                          "DrawCompleteSem(%u)", i);
 
         if (demo->separate_present_queue) {
             err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL,
-                                    &demo->swapchain_resources[i].image_ownership_semaphore);
+                                    &sc->swapchain_resources[i].image_ownership_semaphore);
             assert(!err);
-            demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)demo->swapchain_resources[i].image_ownership_semaphore,
+            demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)sc->swapchain_resources[i].image_ownership_semaphore,
                              "ImageOwnerSem(%u)", i);
         }
     }
 
     if (demo->VK_GOOGLE_display_timing_enabled) {
         VkRefreshCycleDurationGOOGLE rc_dur;
-        err = vkGetRefreshCycleDurationGOOGLE(demo->device, demo->swapchain, &rc_dur);
+        err = vkGetRefreshCycleDurationGOOGLE(demo->device, sc->swapchain, &rc_dur);
         assert(!err);
-        demo->refresh_duration = rc_dur.refreshDuration;
+        sc->refresh_duration = rc_dur.refreshDuration;
 
-        demo->syncd_with_actual_presents = false;
+        sc->syncd_with_actual_presents = false;
         // Initially target 1X the refresh duration:
-        demo->target_IPD = demo->refresh_duration;
-        demo->refresh_duration_multiplier = 1;
-        demo->prev_desired_present_time = 0;
-        demo->next_present_id = 1;
+        sc->target_IPD = sc->refresh_duration;
+        sc->refresh_duration_multiplier = 1;
+        sc->prev_desired_present_time = 0;
+        sc->next_present_id = 1;
     }
 
     if (NULL != swapchainImages) {
@@ -1697,21 +1754,20 @@ static void demo_prepare_swapchain(struct demo *demo) {
         free(presentModes);
     }
 
-    demo_prepare_depth(demo);
-    demo_prepare_framebuffers(demo);
-    demo->swapchain_ready = true;
-    demo->first_swapchain_frame = true;
+    demo_prepare_depth(demo, sc);
+    demo_prepare_framebuffers(demo, sc);
+    sc->swapchain_ready = true;
+    sc->first_swapchain_frame = true;
 }
 
-static void demo_prepare_depth(struct demo *demo) {
-    demo->depth.format = VK_FORMAT_D16_UNORM;
-
+static void demo_prepare_depth(struct demo *demo, PerSwapchain *sc) {
+    // demo->depth.format is already set in demo_prepare()
     const VkImageCreateInfo image = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = NULL,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = demo->depth.format,
-        .extent = {demo->width, demo->height, 1},
+        .extent = {sc->width, sc->height, 1},
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -1741,36 +1797,36 @@ static void demo_prepare_depth(struct demo *demo) {
     bool U_ASSERT_ONLY pass;
 
     /* create image */
-    err = vkCreateImage(demo->device, &image, NULL, &demo->depth.image);
+    err = vkCreateImage(demo->device, &image, NULL, &sc->depth.image);
     assert(!err);
-    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)demo->depth.image, "DepthImage");
+    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)sc->depth.image, "DepthImage");
 
-    vkGetImageMemoryRequirements(demo->device, demo->depth.image, &mem_reqs);
+    vkGetImageMemoryRequirements(demo->device, sc->depth.image, &mem_reqs);
     assert(!err);
 
-    demo->depth.mem_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    demo->depth.mem_alloc.pNext = NULL;
-    demo->depth.mem_alloc.allocationSize = mem_reqs.size;
-    demo->depth.mem_alloc.memoryTypeIndex = 0;
+    sc->depth.mem_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    sc->depth.mem_alloc.pNext = NULL;
+    sc->depth.mem_alloc.allocationSize = mem_reqs.size;
+    sc->depth.mem_alloc.memoryTypeIndex = 0;
 
     pass = memory_type_from_properties(demo, mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                       &demo->depth.mem_alloc.memoryTypeIndex);
+                                       &sc->depth.mem_alloc.memoryTypeIndex);
     assert(pass);
 
     /* allocate memory */
-    err = vkAllocateMemory(demo->device, &demo->depth.mem_alloc, NULL, &demo->depth.mem);
+    err = vkAllocateMemory(demo->device, &sc->depth.mem_alloc, NULL, &sc->depth.mem);
     assert(!err);
-    demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)demo->depth.mem, "DepthMem");
+    demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)sc->depth.mem, "DepthMem");
 
     /* bind memory */
-    err = vkBindImageMemory(demo->device, demo->depth.image, demo->depth.mem, 0);
+    err = vkBindImageMemory(demo->device, sc->depth.image, sc->depth.mem, 0);
     assert(!err);
 
     /* create image view */
-    view.image = demo->depth.image;
-    err = vkCreateImageView(demo->device, &view, NULL, &demo->depth.view);
+    view.image = sc->depth.image;
+    err = vkCreateImageView(demo->device, &view, NULL, &sc->depth.view);
     assert(!err);
-    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)demo->depth.view, "DepthView");
+    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)sc->depth.view, "DepthView");
 }
 
 /* Convert ppm image data from header file into RGBA texture image */
@@ -2063,7 +2119,7 @@ static void demo_prepare_textures(struct demo *demo) {
     }
 }
 
-void demo_prepare_cube_data_buffers(struct demo *demo) {
+void demo_prepare_cube_data_buffers(struct demo *demo, PerSwapchain *sc) {
     VkBufferCreateInfo buf_info;
     VkMemoryRequirements mem_reqs;
     VkMemoryAllocateInfo mem_alloc;
@@ -2094,11 +2150,11 @@ void demo_prepare_cube_data_buffers(struct demo *demo) {
     buf_info.size = sizeof(data);
 
     for (unsigned int i = 0; i < FRAME_LAG; i++) {
-        err = vkCreateBuffer(demo->device, &buf_info, NULL, &demo->submission_resources[i].uniform_buffer);
+        err = vkCreateBuffer(demo->device, &buf_info, NULL, &sc->submission_resources[i].uniform_buffer);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_BUFFER, (uint64_t)demo->submission_resources[i].uniform_buffer, "UniformBuf(%u)", i);
+        demo_name_object(demo, VK_OBJECT_TYPE_BUFFER, (uint64_t)sc->submission_resources[i].uniform_buffer, "UniformBuf(%u)", i);
 
-        vkGetBufferMemoryRequirements(demo->device, demo->submission_resources[i].uniform_buffer, &mem_reqs);
+        vkGetBufferMemoryRequirements(demo->device, sc->submission_resources[i].uniform_buffer, &mem_reqs);
 
         mem_alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         mem_alloc.pNext = NULL;
@@ -2110,19 +2166,19 @@ void demo_prepare_cube_data_buffers(struct demo *demo) {
                                            &mem_alloc.memoryTypeIndex);
         assert(pass);
 
-        err = vkAllocateMemory(demo->device, &mem_alloc, NULL, &demo->submission_resources[i].uniform_memory);
+        err = vkAllocateMemory(demo->device, &mem_alloc, NULL, &sc->submission_resources[i].uniform_memory);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)demo->submission_resources[i].uniform_memory,
+        demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)sc->submission_resources[i].uniform_memory,
                          "UniformMem(%u)", i);
 
-        err = vkMapMemory(demo->device, demo->submission_resources[i].uniform_memory, 0, VK_WHOLE_SIZE, 0,
-                          &demo->submission_resources[i].uniform_memory_ptr);
+        err = vkMapMemory(demo->device, sc->submission_resources[i].uniform_memory, 0, VK_WHOLE_SIZE, 0,
+                          &sc->submission_resources[i].uniform_memory_ptr);
         assert(!err);
 
-        memcpy(demo->submission_resources[i].uniform_memory_ptr, &data, sizeof data);
+        memcpy(sc->submission_resources[i].uniform_memory_ptr, &data, sizeof data);
 
-        err = vkBindBufferMemory(demo->device, demo->submission_resources[i].uniform_buffer,
-                                 demo->submission_resources[i].uniform_memory, 0);
+        err = vkBindBufferMemory(demo->device, sc->submission_resources[i].uniform_buffer,
+                                 sc->submission_resources[i].uniform_memory, 0);
         assert(!err);
     }
 }
@@ -2420,18 +2476,18 @@ static void demo_prepare_descriptor_pool(struct demo *demo) {
         [0] =
             {
                 .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .descriptorCount = FRAME_LAG,
+                .descriptorCount = FRAME_LAG * demo->swapchain_count,
             },
         [1] =
             {
                 .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .descriptorCount = FRAME_LAG * DEMO_TEXTURE_COUNT,
+                .descriptorCount = FRAME_LAG * DEMO_TEXTURE_COUNT * demo->swapchain_count,
             },
     };
     const VkDescriptorPoolCreateInfo descriptor_pool = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .pNext = NULL,
-        .maxSets = FRAME_LAG,
+        .maxSets = FRAME_LAG * demo->swapchain_count,
         .poolSizeCount = 2,
         .pPoolSizes = type_counts,
     };
@@ -2441,7 +2497,7 @@ static void demo_prepare_descriptor_pool(struct demo *demo) {
     assert(!err);
 }
 
-static void demo_prepare_descriptor_set(struct demo *demo) {
+static void demo_prepare_descriptor_set(struct demo *demo, PerSwapchain *sc) {
     VkDescriptorImageInfo tex_descs[DEMO_TEXTURE_COUNT];
     VkWriteDescriptorSet writes[2];
     VkResult U_ASSERT_ONLY err;
@@ -2477,18 +2533,18 @@ static void demo_prepare_descriptor_set(struct demo *demo) {
     writes[1].pImageInfo = tex_descs;
 
     for (unsigned int i = 0; i < FRAME_LAG; i++) {
-        err = vkAllocateDescriptorSets(demo->device, &alloc_info, &demo->submission_resources[i].descriptor_set);
+        err = vkAllocateDescriptorSets(demo->device, &alloc_info, &sc->submission_resources[i].descriptor_set);
         assert(!err);
-        buffer_info.buffer = demo->submission_resources[i].uniform_buffer;
-        writes[0].dstSet = demo->submission_resources[i].descriptor_set;
-        writes[1].dstSet = demo->submission_resources[i].descriptor_set;
+        buffer_info.buffer = sc->submission_resources[i].uniform_buffer;
+        writes[0].dstSet = sc->submission_resources[i].descriptor_set;
+        writes[1].dstSet = sc->submission_resources[i].descriptor_set;
         vkUpdateDescriptorSets(demo->device, 2, writes, 0, NULL);
     }
 }
 
-static void demo_prepare_framebuffers(struct demo *demo) {
+static void demo_prepare_framebuffers(struct demo *demo, PerSwapchain *sc) {
     VkImageView attachments[2];
-    attachments[1] = demo->depth.view;
+    attachments[1] = sc->depth.view;
 
     const VkFramebufferCreateInfo fb_info = {
         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -2496,23 +2552,23 @@ static void demo_prepare_framebuffers(struct demo *demo) {
         .renderPass = demo->render_pass,
         .attachmentCount = 2,
         .pAttachments = attachments,
-        .width = demo->width,
-        .height = demo->height,
+        .width = sc->width,
+        .height = sc->height,
         .layers = 1,
     };
     VkResult U_ASSERT_ONLY err;
     uint32_t i;
 
-    for (i = 0; i < demo->swapchainImageCount; i++) {
-        attachments[0] = demo->swapchain_resources[i].view;
-        err = vkCreateFramebuffer(demo->device, &fb_info, NULL, &demo->swapchain_resources[i].framebuffer);
+    for (i = 0; i < sc->swapchainImageCount; i++) {
+        attachments[0] = sc->swapchain_resources[i].view;
+        err = vkCreateFramebuffer(demo->device, &fb_info, NULL, &sc->swapchain_resources[i].framebuffer);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_FRAMEBUFFER, (uint64_t)demo->swapchain_resources[i].framebuffer, "Framebuffer(%u)",
+        demo_name_object(demo, VK_OBJECT_TYPE_FRAMEBUFFER, (uint64_t)sc->swapchain_resources[i].framebuffer, "Framebuffer(%u)",
                          i);
     }
 }
 
-static void demo_prepare_submission_sync_objects(struct demo *demo) {
+static void demo_prepare_submission_sync_objects(struct demo *demo, PerSwapchain *sc) {
     VkSemaphoreCreateInfo semaphoreCreateInfo = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
         .pNext = NULL,
@@ -2524,12 +2580,12 @@ static void demo_prepare_submission_sync_objects(struct demo *demo) {
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .pNext = NULL, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
     VkResult U_ASSERT_ONLY err;
     for (uint32_t i = 0; i < FRAME_LAG; i++) {
-        err = vkCreateFence(demo->device, &fence_ci, NULL, &demo->submission_resources[i].fence);
+        err = vkCreateFence(demo->device, &fence_ci, NULL, &sc->submission_resources[i].fence);
         assert(!err);
 
-        err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL, &demo->submission_resources[i].image_acquired_semaphore);
+        err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL, &sc->submission_resources[i].image_acquired_semaphore);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)demo->submission_resources[i].image_acquired_semaphore,
+        demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)sc->submission_resources[i].image_acquired_semaphore,
                          "AcquireSem(%u)", i);
     }
 }
@@ -2568,7 +2624,10 @@ static void demo_prepare(struct demo *demo) {
     assert(!err);
 
     demo_prepare_textures(demo);
-    demo_prepare_cube_data_buffers(demo);
+
+    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
+        demo_prepare_cube_data_buffers(demo, &demo->swapchains[s]);
+    }
 
     demo_prepare_descriptor_layout(demo);
 
@@ -2577,59 +2636,86 @@ static void demo_prepare(struct demo *demo) {
     demo_prepare_render_pass(demo);
     demo_prepare_pipeline(demo);
 
-    for (uint32_t i = 0; i < FRAME_LAG; i++) {
-        err = vkAllocateCommandBuffers(demo->device, &cmd, &demo->submission_resources[i].cmd);
-        assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)demo->submission_resources[i].cmd, "MainCommandBuffer(%u)",
-                         i);
-    }
+    // Create per-swapchain command pools and command buffers
+    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
+        PerSwapchain *sc = &demo->swapchains[s];
 
-    if (demo->separate_present_queue) {
-        const VkCommandPoolCreateInfo present_cmd_pool_info = {
+        const VkCommandPoolCreateInfo sc_cmd_pool_info = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
             .pNext = NULL,
-            .queueFamilyIndex = demo->present_queue_family_index,
-            .flags = 0,
+            .queueFamilyIndex = demo->graphics_queue_family_index,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         };
-        err = vkCreateCommandPool(demo->device, &present_cmd_pool_info, NULL, &demo->present_cmd_pool);
+        err = vkCreateCommandPool(demo->device, &sc_cmd_pool_info, NULL, &sc->cmd_pool);
         assert(!err);
-        const VkCommandBufferAllocateInfo present_cmd_info = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .pNext = NULL,
-            .commandPool = demo->present_cmd_pool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = 1,
-        };
-        for (uint32_t i = 0; i < FRAME_LAG; i++) {
-            err = vkAllocateCommandBuffers(demo->device, &present_cmd_info, &demo->submission_resources[i].graphics_to_present_cmd);
-            assert(!err);
-            demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)demo->submission_resources[i].graphics_to_present_cmd,
-                             "GfxToPresent(%u)", i);
-        }
-    }
 
-    // Allocate stupid transition command buffers if enabled
-    if (demo->stupid_transition) {
-        VkCommandPool transition_pool = demo->separate_present_queue ? demo->present_cmd_pool : demo->cmd_pool;
-        const VkCommandBufferAllocateInfo transition_cmd_info = {
+        const VkCommandBufferAllocateInfo sc_cmd = {
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .pNext = NULL,
-            .commandPool = transition_pool,
+            .commandPool = sc->cmd_pool,
             .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
             .commandBufferCount = 1,
         };
         for (uint32_t i = 0; i < FRAME_LAG; i++) {
-            err = vkAllocateCommandBuffers(demo->device, &transition_cmd_info, &demo->submission_resources[i].stupid_transition_cmd);
+            err = vkAllocateCommandBuffers(demo->device, &sc_cmd, &sc->submission_resources[i].cmd);
             assert(!err);
-            demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)demo->submission_resources[i].stupid_transition_cmd,
-                             "StupidTransition(%u)", i);
+            demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)sc->submission_resources[i].cmd,
+                             "MainCommandBuffer(%u,%u)", s, i);
+        }
+
+        if (demo->separate_present_queue) {
+            const VkCommandPoolCreateInfo present_cmd_pool_info = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                .pNext = NULL,
+                .queueFamilyIndex = demo->present_queue_family_index,
+                .flags = 0,
+            };
+            err = vkCreateCommandPool(demo->device, &present_cmd_pool_info, NULL, &sc->present_cmd_pool);
+            assert(!err);
+            const VkCommandBufferAllocateInfo present_cmd_info = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .pNext = NULL,
+                .commandPool = sc->present_cmd_pool,
+                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                .commandBufferCount = 1,
+            };
+            for (uint32_t i = 0; i < FRAME_LAG; i++) {
+                err = vkAllocateCommandBuffers(demo->device, &present_cmd_info,
+                                              &sc->submission_resources[i].graphics_to_present_cmd);
+                assert(!err);
+                demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                 (uint64_t)sc->submission_resources[i].graphics_to_present_cmd,
+                                 "GfxToPresent(%u,%u)", s, i);
+            }
+        }
+
+        // Allocate stupid transition command buffers if enabled
+        if (demo->stupid_transition) {
+            VkCommandPool transition_pool = demo->separate_present_queue ? sc->present_cmd_pool : sc->cmd_pool;
+            const VkCommandBufferAllocateInfo transition_cmd_info = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                .pNext = NULL,
+                .commandPool = transition_pool,
+                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                .commandBufferCount = 1,
+            };
+            for (uint32_t i = 0; i < FRAME_LAG; i++) {
+                err = vkAllocateCommandBuffers(demo->device, &transition_cmd_info,
+                                              &sc->submission_resources[i].stupid_transition_cmd);
+                assert(!err);
+                demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER,
+                                 (uint64_t)sc->submission_resources[i].stupid_transition_cmd,
+                                 "StupidTransition(%u,%u)", s, i);
+            }
         }
     }
 
     demo_prepare_descriptor_pool(demo);
-    demo_prepare_descriptor_set(demo);
 
-    demo_prepare_submission_sync_objects(demo);
+    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
+        demo_prepare_descriptor_set(demo, &demo->swapchains[s]);
+        demo_prepare_submission_sync_objects(demo, &demo->swapchains[s]);
+    }
 
     /*
      * Prepare functions above may generate pipeline commands
@@ -2640,9 +2726,11 @@ static void demo_prepare(struct demo *demo) {
     if (demo->staging_texture.buffer) {
         demo_destroy_texture(demo, &demo->staging_texture);
     }
-    demo->current_submission_index = 0;
     demo->initialized = true;
-    demo_prepare_swapchain(demo);
+    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
+        demo->swapchains[s].current_submission_index = 0;
+        demo_prepare_swapchain(demo, &demo->swapchains[s]);
+    }
 }
 
 static void demo_cleanup(struct demo *demo) {
@@ -2651,30 +2739,36 @@ static void demo_cleanup(struct demo *demo) {
     demo->initialized = false;
     vkDeviceWaitIdle(demo->device);
 
-    // Wait for fences from present operations
-    for (i = 0; i < FRAME_LAG; i++) {
-        vkWaitForFences(demo->device, 1, &demo->submission_resources[i].fence, VK_TRUE, UINT64_MAX);
+    // Wait for fences from present operations across all swapchains
+    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
+        PerSwapchain *sc = &demo->swapchains[s];
+        for (i = 0; i < FRAME_LAG; i++) {
+            vkWaitForFences(demo->device, 1, &sc->submission_resources[i].fence, VK_TRUE, UINT64_MAX);
+        }
     }
 
-    // If the window is currently minimized, demo_resize has already done some cleanup for us.
-    if (!demo->is_minimized) {
-        vkDestroyDescriptorPool(demo->device, demo->desc_pool, NULL);
+    // Shared resource cleanup
+    vkDestroyDescriptorPool(demo->device, demo->desc_pool, NULL);
 
-        vkDestroyPipeline(demo->device, demo->pipeline, NULL);
-        vkDestroyPipelineCache(demo->device, demo->pipelineCache, NULL);
-        vkDestroyRenderPass(demo->device, demo->render_pass, NULL);
-        vkDestroyPipelineLayout(demo->device, demo->pipeline_layout, NULL);
-        vkDestroyDescriptorSetLayout(demo->device, demo->desc_layout, NULL);
+    vkDestroyPipeline(demo->device, demo->pipeline, NULL);
+    vkDestroyPipelineCache(demo->device, demo->pipelineCache, NULL);
+    vkDestroyRenderPass(demo->device, demo->render_pass, NULL);
+    vkDestroyPipelineLayout(demo->device, demo->pipeline_layout, NULL);
+    vkDestroyDescriptorSetLayout(demo->device, demo->desc_layout, NULL);
 
-        for (i = 0; i < DEMO_TEXTURE_COUNT; i++) {
-            vkDestroyImageView(demo->device, demo->textures[i].view, NULL);
-            vkDestroyImage(demo->device, demo->textures[i].image, NULL);
-            vkFreeMemory(demo->device, demo->textures[i].mem, NULL);
-            vkDestroySampler(demo->device, demo->textures[i].sampler, NULL);
-        }
+    for (i = 0; i < DEMO_TEXTURE_COUNT; i++) {
+        vkDestroyImageView(demo->device, demo->textures[i].view, NULL);
+        vkDestroyImage(demo->device, demo->textures[i].image, NULL);
+        vkFreeMemory(demo->device, demo->textures[i].mem, NULL);
+        vkDestroySampler(demo->device, demo->textures[i].sampler, NULL);
+    }
 
-        // Test shutdown hang: acquire image with fence and semaphore, destroy swapchain, then wait
-        if (demo->test_shutdown_hang && demo->swapchain != VK_NULL_HANDLE) {
+    // Per-swapchain cleanup
+    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
+        PerSwapchain *sc = &demo->swapchains[s];
+
+        // Test shutdown hang: only for first swapchain
+        if (s == 0 && demo->test_shutdown_hang && sc->swapchain != VK_NULL_HANDLE) {
             VkResult err;
 
             // Create fence for the test
@@ -2704,12 +2798,12 @@ static void demo_cleanup(struct demo *demo) {
 
             // Acquire next image with both fence and semaphore
             uint32_t image_index;
-            err = vkAcquireNextImageKHR(demo->device, demo->swapchain, UINT64_MAX,
+            err = vkAcquireNextImageKHR(demo->device, sc->swapchain, UINT64_MAX,
                                         test_semaphore, test_fence, &image_index);
 
             // Destroy swapchain immediately after acquire
-            vkDestroySwapchainKHR(demo->device, demo->swapchain, NULL);
-            demo->swapchain = VK_NULL_HANDLE;
+            vkDestroySwapchainKHR(demo->device, sc->swapchain, NULL);
+            sc->swapchain = VK_NULL_HANDLE;
 
             // Now try to wait on fence and semaphore - this will hang if driver doesn't handle it properly
             if (err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR) {
@@ -2764,43 +2858,48 @@ static void demo_cleanup(struct demo *demo) {
             vkDestroyFence(demo->device, semaphore_wait_fence, NULL);
             vkDestroySemaphore(demo->device, test_semaphore, NULL);
             vkDestroyFence(demo->device, test_fence, NULL);
-        } else {
-            vkDestroySwapchainKHR(demo->device, demo->swapchain, NULL);
+        } else if (sc->swapchain != VK_NULL_HANDLE) {
+            vkDestroySwapchainKHR(demo->device, sc->swapchain, NULL);
         }
 
-        vkDestroyImageView(demo->device, demo->depth.view, NULL);
-        vkDestroyImage(demo->device, demo->depth.image, NULL);
-        vkFreeMemory(demo->device, demo->depth.mem, NULL);
+        vkDestroyImageView(demo->device, sc->depth.view, NULL);
+        vkDestroyImage(demo->device, sc->depth.image, NULL);
+        vkFreeMemory(demo->device, sc->depth.mem, NULL);
 
-        for (i = 0; i < demo->swapchainImageCount; i++) {
-            vkDestroyImageView(demo->device, demo->swapchain_resources[i].view, NULL);
-            vkDestroyFramebuffer(demo->device, demo->swapchain_resources[i].framebuffer, NULL);
-            vkDestroySemaphore(demo->device, demo->swapchain_resources[i].draw_complete_semaphore, NULL);
+        for (i = 0; i < sc->swapchainImageCount; i++) {
+            vkDestroyImageView(demo->device, sc->swapchain_resources[i].view, NULL);
+            vkDestroyFramebuffer(demo->device, sc->swapchain_resources[i].framebuffer, NULL);
+            vkDestroySemaphore(demo->device, sc->swapchain_resources[i].draw_complete_semaphore, NULL);
             if (demo->separate_present_queue) {
-                vkDestroySemaphore(demo->device, demo->swapchain_resources[i].image_ownership_semaphore, NULL);
+                vkDestroySemaphore(demo->device, sc->swapchain_resources[i].image_ownership_semaphore, NULL);
             }
         }
 
         for (i = 0; i < FRAME_LAG; i++) {
-            vkDestroyFence(demo->device, demo->submission_resources[i].fence, NULL);
-            vkDestroySemaphore(demo->device, demo->submission_resources[i].image_acquired_semaphore, NULL);
-            vkDestroyBuffer(demo->device, demo->submission_resources[i].uniform_buffer, NULL);
-            vkUnmapMemory(demo->device, demo->submission_resources[i].uniform_memory);
-            vkFreeMemory(demo->device, demo->submission_resources[i].uniform_memory, NULL);
+            vkDestroyFence(demo->device, sc->submission_resources[i].fence, NULL);
+            vkDestroySemaphore(demo->device, sc->submission_resources[i].image_acquired_semaphore, NULL);
+            vkDestroyBuffer(demo->device, sc->submission_resources[i].uniform_buffer, NULL);
+            vkUnmapMemory(demo->device, sc->submission_resources[i].uniform_memory);
+            vkFreeMemory(demo->device, sc->submission_resources[i].uniform_memory, NULL);
         }
-        free(demo->queue_props);
-        vkDestroyCommandPool(demo->device, demo->cmd_pool, NULL);
+
+        vkDestroyCommandPool(demo->device, sc->cmd_pool, NULL);
 
         if (demo->separate_present_queue) {
-            vkDestroyCommandPool(demo->device, demo->present_cmd_pool, NULL);
+            vkDestroyCommandPool(demo->device, sc->present_cmd_pool, NULL);
         }
+
+        vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
     }
+
+    free(demo->queue_props);
+    vkDestroyCommandPool(demo->device, demo->cmd_pool, NULL);
+
     vkDeviceWaitIdle(demo->device);
     vkDestroyDevice(demo->device, NULL);
     if (demo->validate) {
         vkDestroyDebugUtilsMessengerEXT(demo->inst, demo->dbg_messenger, NULL);
     }
-    vkDestroySurfaceKHR(demo->inst, demo->surface, NULL);
 
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
     if (demo->wsi_platform == WSI_PLATFORM_XLIB) {
@@ -2852,7 +2951,7 @@ static void demo_cleanup(struct demo *demo) {
     unload_vulkan_library();
 }
 
-static void demo_resize(struct demo *demo) {
+static void demo_resize(struct demo *demo, PerSwapchain *sc) {
     uint32_t i;
 
     // Don't react to resize until after first initialization.
@@ -2862,11 +2961,11 @@ static void demo_resize(struct demo *demo) {
 
     // Don't do anything if the surface has zero size, as vulkan disallows creating swapchains with zero area
     // We use is_minimized to track this because zero size window usually occurs from minimizing
-    if (demo->width == 0 || demo->height == 0) {
-        demo->is_minimized = true;
+    if (sc->width == 0 || sc->height == 0) {
+        sc->is_minimized = true;
         return;
     } else {
-        demo->is_minimized = false;
+        sc->is_minimized = false;
     }
 
     // In order to properly resize the window, we must re-create the
@@ -2874,48 +2973,51 @@ static void demo_resize(struct demo *demo) {
     //
     // First, destroy the old swapchain and its associated resources, setting swapchain_ready to false to prevent draw from running
 
-    if (demo->swapchain_ready) {
-        demo->swapchain_ready = false;
+    if (sc->swapchain_ready) {
+        sc->swapchain_ready = false;
         vkDeviceWaitIdle(demo->device);
 
-        vkDestroyImageView(demo->device, demo->depth.view, NULL);
-        vkDestroyImage(demo->device, demo->depth.image, NULL);
-        vkFreeMemory(demo->device, demo->depth.mem, NULL);
-        memset(&(demo->depth), 0, sizeof(demo->depth));
+        vkDestroyImageView(demo->device, sc->depth.view, NULL);
+        vkDestroyImage(demo->device, sc->depth.image, NULL);
+        vkFreeMemory(demo->device, sc->depth.mem, NULL);
+        memset(&(sc->depth), 0, sizeof(sc->depth));
 
-        for (i = 0; i < demo->swapchainImageCount; i++) {
-            vkDestroyImageView(demo->device, demo->swapchain_resources[i].view, NULL);
-            vkDestroyFramebuffer(demo->device, demo->swapchain_resources[i].framebuffer, NULL);
-            vkDestroySemaphore(demo->device, demo->swapchain_resources[i].draw_complete_semaphore, NULL);
+        for (i = 0; i < sc->swapchainImageCount; i++) {
+            vkDestroyImageView(demo->device, sc->swapchain_resources[i].view, NULL);
+            vkDestroyFramebuffer(demo->device, sc->swapchain_resources[i].framebuffer, NULL);
+            vkDestroySemaphore(demo->device, sc->swapchain_resources[i].draw_complete_semaphore, NULL);
             if (demo->separate_present_queue) {
-                vkDestroySemaphore(demo->device, demo->swapchain_resources[i].image_ownership_semaphore, NULL);
+                vkDestroySemaphore(demo->device, sc->swapchain_resources[i].image_ownership_semaphore, NULL);
             }
         }
-        memset(&(demo->swapchain_resources), 0, sizeof(SwapchainImageResources) * MAX_SWAPCHAIN_IMAGE_COUNT);
+        memset(&(sc->swapchain_resources), 0, sizeof(SwapchainImageResources) * MAX_SWAPCHAIN_IMAGE_COUNT);
     }
 
     // Second, recreate the swapchain, depth buffer, and framebuffers.
-    demo_prepare_swapchain(demo);
+    demo_prepare_swapchain(demo, sc);
 }
 
 // On MS-Windows, make this a global, so it's available to WndProc()
 struct demo demo;
 
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
-static void demo_run(struct demo *demo) {
-    if (!demo->initialized || !demo->swapchain_ready) return;
+static void demo_run(struct demo *demo, PerSwapchain *sc) {
+    if (!demo->initialized || !sc->swapchain_ready) return;
 
-    demo_draw(demo);
-    if (!demo->is_minimized) {
-        demo->curFrame++;
+    demo_draw(demo, sc);
+    if (!sc->is_minimized) {
+        sc->curFrame++;
     }
-    if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) {
+    if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
         PostQuitMessage(validation_error);
     }
 }
 
 // MS-Windows event handling function:
 LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    PerSwapchain *sc = (PerSwapchain *)GetWindowLongPtr(hWnd, GWLP_USERDATA);
+    if (!sc) sc = &demo.swapchains[0];  // fallback during window creation
+
     switch (uMsg) {
         case WM_CLOSE:
             PostQuitMessage(validation_error);
@@ -2925,7 +3027,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             // events - don't make more Vulkan calls if we got here from the
             // callback
             if (!in_callback) {
-                demo_run(&demo);
+                demo_run(&demo, sc);
             }
             break;
         case WM_GETMINMAXINFO:  // set window's minimum size
@@ -2938,9 +3040,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             // it was minimized. Vulkan doesn't support images or swapchains
             // with width=0 and height=0.
             if (wParam != SIZE_MINIMIZED) {
-                demo.width = lParam & 0xffff;
-                demo.height = (lParam & 0xffff0000) >> 16;
-                demo_resize(&demo);
+                sc->width = lParam & 0xffff;
+                sc->height = (lParam & 0xffff0000) >> 16;
+                demo_resize(&demo, sc);
             }
             break;
         case WM_KEYDOWN:
@@ -2949,10 +3051,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                     PostQuitMessage(validation_error);
                     break;
                 case VK_LEFT:
-                    demo.spin_angle -= demo.spin_increment;
+                    sc->spin_angle -= sc->spin_increment;
                     break;
                 case VK_RIGHT:
-                    demo.spin_angle += demo.spin_increment;
+                    sc->spin_angle += sc->spin_increment;
                     break;
                 case VK_SPACE:
                     demo.pause = !demo.pause;
@@ -2965,31 +3067,36 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     return (DefWindowProc(hWnd, uMsg, wParam, lParam));
 }
 
-static void demo_create_window(struct demo *demo) {
-    WNDCLASSEX win_class;
-
-    // Initialize the window class structure:
-    win_class.cbSize = sizeof(WNDCLASSEX);
-    win_class.style = CS_HREDRAW | CS_VREDRAW;
-    win_class.lpfnWndProc = WndProc;
-    win_class.cbClsExtra = 0;
-    win_class.cbWndExtra = 0;
-    win_class.hInstance = demo->connection;  // hInstance
-    win_class.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-    win_class.hCursor = LoadCursor(NULL, IDC_ARROW);
-    win_class.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
-    win_class.lpszMenuName = NULL;
-    win_class.lpszClassName = demo->name;
-    win_class.hIconSm = LoadIcon(NULL, IDI_WINLOGO);
-    // Register window class:
-    if (!RegisterClassEx(&win_class)) {
-        // It didn't work, so try to give a useful error:
-        printf("Unexpected error trying to start the application!\n");
-        fflush(stdout);
-        exit(1);
+static void demo_create_window(struct demo *demo, PerSwapchain *sc) {
+    // Register the window class only once (on first call)
+    static bool class_registered = false;
+    if (!class_registered) {
+        WNDCLASSEX win_class;
+        // Initialize the window class structure:
+        win_class.cbSize = sizeof(WNDCLASSEX);
+        win_class.style = CS_HREDRAW | CS_VREDRAW;
+        win_class.lpfnWndProc = WndProc;
+        win_class.cbClsExtra = 0;
+        win_class.cbWndExtra = 0;
+        win_class.hInstance = demo->connection;  // hInstance
+        win_class.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+        win_class.hCursor = LoadCursor(NULL, IDC_ARROW);
+        win_class.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        win_class.lpszMenuName = NULL;
+        win_class.lpszClassName = demo->name;
+        win_class.hIconSm = LoadIcon(NULL, IDI_WINLOGO);
+        // Register window class:
+        if (!RegisterClassEx(&win_class)) {
+            // It didn't work, so try to give a useful error:
+            printf("Unexpected error trying to start the application!\n");
+            fflush(stdout);
+            exit(1);
+        }
+        class_registered = true;
     }
+
     // Create window with the registered class:
-    RECT wr = {0, 0, demo->width, demo->height};
+    RECT wr = {0, 0, sc->width, sc->height};
 
     DWORD style;
     if (demo->borderless) {
@@ -3000,23 +3107,29 @@ static void demo_create_window(struct demo *demo) {
         AdjustWindowRect(&wr, style & ~WS_VISIBLE, FALSE);
     }
 
-    demo->window = CreateWindowEx(0,
-                                  demo->name,            // class name
-                                  demo->name,            // app name
-                                  style,                 // window style
-                                  0, 0,                // x/y coords
-                                  wr.right - wr.left,  // width
-                                  wr.bottom - wr.top,  // height
-                                  NULL,                // handle to parent
-                                  NULL,                // handle to menu
-                                  demo->connection,    // hInstance
-                                  NULL);               // no extra parameters
-    if (!demo->window) {
+    int win_width = wr.right - wr.left;
+    int x_pos = sc->index * win_width;
+
+    sc->window = CreateWindowEx(0,
+                                demo->name,    // class name
+                                sc->name,      // window title (unique per swapchain)
+                                style,         // window style
+                                x_pos, 0,      // x offset by index, y=0
+                                win_width,     // width
+                                wr.bottom - wr.top,  // height
+                                NULL,          // handle to parent
+                                NULL,          // handle to menu
+                                demo->connection,    // hInstance
+                                NULL);               // no extra parameters
+    if (!sc->window) {
         // It didn't work, so try to give a useful error:
         printf("Cannot create a window in which to draw!\n");
         fflush(stdout);
         exit(1);
     }
+    // Store per-swapchain pointer in window user data for WndProc retrieval
+    SetWindowLongPtr(sc->window, GWLP_USERDATA, (LONG_PTR)sc);
+
     // Window client area size must be at least 1 pixel high, to prevent crash.
     demo->minsize.x = GetSystemMetrics(SM_CXMINTRACK);
     demo->minsize.y = GetSystemMetrics(SM_CYMINTRACK) + 1;
@@ -3059,6 +3172,7 @@ static void demo_create_xlib_window(struct demo *demo) {
     XSetWMProtocols(demo->xlib_display, demo->xlib_window, &demo->xlib_wm_delete_window, 1);
 }
 static void demo_handle_xlib_event(struct demo *demo, const XEvent *event) {
+    PerSwapchain *sc = &demo->swapchains[0];
     switch (event->type) {
         case ClientMessage:
             if ((Atom)event->xclient.data.l[0] == demo->xlib_wm_delete_window) demo->quit = true;
@@ -3069,10 +3183,10 @@ static void demo_handle_xlib_event(struct demo *demo, const XEvent *event) {
                     demo->quit = true;
                     break;
                 case 0x71:  // left arrow key
-                    demo->spin_angle -= demo->spin_increment;
+                    sc->spin_angle -= sc->spin_increment;
                     break;
                 case 0x72:  // right arrow key
-                    demo->spin_angle += demo->spin_increment;
+                    sc->spin_angle += sc->spin_increment;
                     break;
                 case 0x41:  // space bar
                     demo->pause = !demo->pause;
@@ -3080,10 +3194,10 @@ static void demo_handle_xlib_event(struct demo *demo, const XEvent *event) {
             }
             break;
         case ConfigureNotify:
-            if ((demo->width != event->xconfigure.width) || (demo->height != event->xconfigure.height)) {
-                demo->width = event->xconfigure.width;
-                demo->height = event->xconfigure.height;
-                demo_resize(demo);
+            if ((sc->width != event->xconfigure.width) || (sc->height != event->xconfigure.height)) {
+                sc->width = event->xconfigure.width;
+                sc->height = event->xconfigure.height;
+                demo_resize(demo, sc);
             }
             break;
         default:
@@ -3092,6 +3206,7 @@ static void demo_handle_xlib_event(struct demo *demo, const XEvent *event) {
 }
 
 static void demo_run_xlib(struct demo *demo) {
+    PerSwapchain *sc = &demo->swapchains[0];
     while (!demo->quit) {
         XEvent event;
 
@@ -3103,18 +3218,19 @@ static void demo_run_xlib(struct demo *demo) {
             XNextEvent(demo->xlib_display, &event);
             demo_handle_xlib_event(demo, &event);
         }
-        if (demo->initialized && demo->swapchain_ready) {
-            demo_draw(demo);
-            if (!demo->is_minimized) {
-                demo->curFrame++;
+        if (demo->initialized && sc->swapchain_ready) {
+            demo_draw(demo, sc);
+            if (!sc->is_minimized) {
+                sc->curFrame++;
             }
-            if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) demo->quit = true;
+            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
         }
     }
 }
 #endif
 #if defined(VK_USE_PLATFORM_XCB_KHR)
 static void demo_handle_xcb_event(struct demo *demo, const xcb_generic_event_t *event) {
+    PerSwapchain *sc = &demo->swapchains[0];
     uint8_t event_code = event->response_type & 0x7f;
     switch (event_code) {
         case XCB_EXPOSE:
@@ -3133,10 +3249,10 @@ static void demo_handle_xcb_event(struct demo *demo, const xcb_generic_event_t *
                     demo->quit = true;
                     break;
                 case 0x71:  // left arrow key
-                    demo->spin_angle -= demo->spin_increment;
+                    sc->spin_angle -= sc->spin_increment;
                     break;
                 case 0x72:  // right arrow key
-                    demo->spin_angle += demo->spin_increment;
+                    sc->spin_angle += sc->spin_increment;
                     break;
                 case 0x41:  // space bar
                     demo->pause = !demo->pause;
@@ -3145,10 +3261,10 @@ static void demo_handle_xcb_event(struct demo *demo, const xcb_generic_event_t *
         } break;
         case XCB_CONFIGURE_NOTIFY: {
             const xcb_configure_notify_event_t *cfg = (const xcb_configure_notify_event_t *)event;
-            if ((demo->width != cfg->width) || (demo->height != cfg->height)) {
-                demo->width = cfg->width;
-                demo->height = cfg->height;
-                demo_resize(demo);
+            if ((sc->width != cfg->width) || (sc->height != cfg->height)) {
+                sc->width = cfg->width;
+                sc->height = cfg->height;
+                demo_resize(demo, sc);
             }
         } break;
         default:
@@ -3157,6 +3273,7 @@ static void demo_handle_xcb_event(struct demo *demo, const xcb_generic_event_t *
 }
 
 static void demo_run_xcb(struct demo *demo) {
+    PerSwapchain *sc = &demo->swapchains[0];
     xcb_flush(demo->connection);
 
     while (!demo->quit) {
@@ -3172,12 +3289,12 @@ static void demo_run_xcb(struct demo *demo) {
             free(event);
             event = xcb_poll_for_event(demo->connection);
         }
-        if (demo->initialized && demo->swapchain_ready) {
-            demo_draw(demo);
-            if (!demo->is_minimized) {
-                demo->curFrame++;
+        if (demo->initialized && sc->swapchain_ready) {
+            demo_draw(demo, sc);
+            if (!sc->is_minimized) {
+                sc->curFrame++;
             }
-            if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) demo->quit = true;
+            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
         }
     }
 }
@@ -3225,6 +3342,7 @@ static void demo_create_xcb_window(struct demo *demo) {
 #endif
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR)
 static void demo_run(struct demo *demo) {
+    PerSwapchain *sc = &demo->swapchains[0];
     while (!demo->quit) {
         // Flush any commands to the server
         wl_display_flush(demo->wayland_display);
@@ -3243,12 +3361,12 @@ static void demo_run(struct demo *demo) {
 
             // Pump events
             wl_display_dispatch_pending(demo->wayland_display);
-            if (demo->initialized && demo->swapchain_ready) {
-                demo_draw(demo);
-                if (!demo->is_minimized) {
-                    demo->curFrame++;
+            if (demo->initialized && sc->swapchain_ready) {
+                demo_draw(demo, sc);
+                if (!sc->is_minimized) {
+                    sc->curFrame++;
                 }
-                if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) demo->quit = true;
+                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
             }
         }
     }
@@ -3256,15 +3374,16 @@ static void demo_run(struct demo *demo) {
 
 static void handle_surface_configure(void *data, struct xdg_surface *xdg_surface, uint32_t serial) {
     struct demo *demo = (struct demo *)data;
+    PerSwapchain *sc = &demo->swapchains[0];
     xdg_surface_ack_configure(xdg_surface, serial);
     demo->xdg_surface_has_been_configured = 1;
     if (demo->pending_width > 0) {
-        demo->width = demo->pending_width;
+        sc->width = demo->pending_width;
     }
     if (demo->pending_height > 0) {
-        demo->height = demo->pending_height;
+        sc->height = demo->pending_height;
     }
-    demo_resize(demo);
+    demo_resize(demo, sc);
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {handle_surface_configure};
@@ -3368,16 +3487,17 @@ static void demo_create_directfb_window(struct demo *demo) {
 }
 
 static void demo_handle_directfb_event(struct demo *demo, const DFBInputEvent *event) {
+    PerSwapchain *sc = &demo->swapchains[0];
     if (event->type != DIET_KEYPRESS) return;
     switch (event->key_symbol) {
         case DIKS_ESCAPE:  // Escape
             demo->quit = true;
             break;
         case DIKS_CURSOR_LEFT:  // left arrow key
-            demo->spin_angle -= demo->spin_increment;
+            sc->spin_angle -= sc->spin_increment;
             break;
         case DIKS_CURSOR_RIGHT:  // right arrow key
-            demo->spin_angle += demo->spin_increment;
+            sc->spin_angle += sc->spin_increment;
             break;
         case DIKS_SPACE:  // space bar
             demo->pause = !demo->pause;
@@ -3388,6 +3508,7 @@ static void demo_handle_directfb_event(struct demo *demo, const DFBInputEvent *e
 }
 
 static void demo_run_directfb(struct demo *demo) {
+    PerSwapchain *sc = &demo->swapchains[0];
     while (!demo->quit) {
         DFBInputEvent event;
 
@@ -3396,12 +3517,12 @@ static void demo_run_directfb(struct demo *demo) {
             if (!demo->event_buffer->GetEvent(demo->event_buffer, DFB_EVENT(&event))) demo_handle_directfb_event(demo, &event);
         } else {
             if (!demo->event_buffer->GetEvent(demo->event_buffer, DFB_EVENT(&event))) demo_handle_directfb_event(demo, &event);
-            if (demo->initialized && demo->swapchain_ready) {
-                demo_draw(demo);
-                if (!demo->is_minimized) {
-                    demo->curFrame++;
+            if (demo->initialized && sc->swapchain_ready) {
+                demo_draw(demo, sc);
+                if (!sc->is_minimized) {
+                    sc->curFrame++;
                 }
-                if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) demo->quit = true;
+                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
             }
         }
     }
@@ -3409,29 +3530,31 @@ static void demo_run_directfb(struct demo *demo) {
 #endif
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
 static void demo_run(struct demo *demo) {
-    if (!demo->initialized || !demo->swapchain_ready) return;
+    PerSwapchain *sc = &demo->swapchains[0];
+    if (!demo->initialized || !sc->swapchain_ready) return;
 
-    demo_draw(demo);
-    if (!demo->is_minimized) {
-        demo->curFrame++;
+    demo_draw(demo, sc);
+    if (!sc->is_minimized) {
+        sc->curFrame++;
     }
 }
 #endif
 #if defined(VK_USE_PLATFORM_METAL_EXT)
 static void demo_run(struct demo *demo) {
-    if (!demo->initialized || !demo->swapchain_ready) return;
+    PerSwapchain *sc = &demo->swapchains[0];
+    if (!demo->initialized || !sc->swapchain_ready) return;
 
-    demo_draw(demo);
-    if (!demo->is_minimized) {
-        demo->curFrame++;
+    demo_draw(demo, sc);
+    if (!sc->is_minimized) {
+        sc->curFrame++;
     }
-    if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) {
+    if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
         demo->quit = TRUE;
     }
 }
 #endif
 #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
-static VkResult demo_create_display_surface(struct demo *demo) {
+static VkResult demo_create_display_surface(struct demo *demo, PerSwapchain *sc) {
     VkResult U_ASSERT_ONLY err;
     uint32_t display_count;
     uint32_t mode_count;
@@ -3557,15 +3680,16 @@ static VkResult demo_create_display_surface(struct demo *demo) {
 
     free(plane_props);
 
-    return vkCreateDisplayPlaneSurfaceKHR(demo->inst, &create_info, NULL, &demo->surface);
+    return vkCreateDisplayPlaneSurfaceKHR(demo->inst, &create_info, NULL, &sc->surface);
 }
 
 static void demo_run_display(struct demo *demo) {
+    PerSwapchain *sc = &demo->swapchains[0];
     while (!demo->quit) {
-        demo_draw(demo);
-        demo->curFrame++;
+        demo_draw(demo, sc);
+        sc->curFrame++;
 
-        if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) {
+        if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
             demo->quit = true;
         }
     }
@@ -3576,6 +3700,7 @@ static void demo_run_display(struct demo *demo) {
 #include <sys/keycodes.h>
 
 static void demo_run(struct demo *demo) {
+    PerSwapchain *sc = &demo->swapchains[0];
     int size[2] = {0, 0};
     screen_window_t win;
     int val;
@@ -3618,10 +3743,10 @@ static void demo_run(struct demo *demo) {
                                 demo->pause = !demo->pause;
                                 break;
                             case KEYCODE_LEFT:
-                                demo->spin_angle -= demo->spin_increment;
+                                sc->spin_angle -= sc->spin_increment;
                                 break;
                             case KEYCODE_RIGHT:
-                                demo->spin_angle += demo->spin_increment;
+                                sc->spin_angle += sc->spin_increment;
                                 break;
                             default:
                                 break;
@@ -3653,9 +3778,9 @@ static void demo_run(struct demo *demo) {
                                     demo->quit = true;
                                     break;
                                 }
-                                demo->width = size[0];
-                                demo->height = size[1];
-                                demo_resize(demo);
+                                sc->width = size[0];
+                                sc->height = size[1];
+                                demo_resize(demo, sc);
                                 break;
                             default:
                                 /* We are not interested in any other events for now */
@@ -3666,13 +3791,13 @@ static void demo_run(struct demo *demo) {
             }
         }
 
-        if (demo->pause || !demo->initialized || !demo->swapchain_ready) {
+        if (demo->pause || !demo->initialized || !sc->swapchain_ready) {
         } else {
-            demo_draw(demo);
-            if (!demo->is_minimized) {
-                demo->curFrame++;
+            demo_draw(demo, sc);
+            if (!sc->is_minimized) {
+                sc->curFrame++;
             }
-            if (demo->frameCount != INT32_MAX && demo->curFrame == demo->frameCount) {
+            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
                 demo->quit = true;
             }
         }
@@ -3817,15 +3942,16 @@ static void keyboard_handle_key(void *data, struct wl_keyboard *keyboard, uint32
                                 uint32_t state) {
     if (state != WL_KEYBOARD_KEY_STATE_RELEASED) return;
     struct demo *demo = data;
+    PerSwapchain *sc = &demo->swapchains[0];
     switch (key) {
         case KEY_ESC:  // Escape
             demo->quit = true;
             break;
         case KEY_LEFT:  // left arrow key
-            demo->spin_angle -= demo->spin_increment;
+            sc->spin_angle -= sc->spin_increment;
             break;
         case KEY_RIGHT:  // right arrow key
-            demo->spin_angle += demo->spin_increment;
+            sc->spin_angle += sc->spin_increment;
             break;
         case KEY_SPACE:  // space bar
             demo->pause = !demo->pause;
@@ -4132,7 +4258,6 @@ static void demo_init_vk(struct demo *demo) {
     char *instance_validation_layers[] = {"VK_LAYER_KHRONOS_validation"};
     demo->enabled_extension_count = 0;
     demo->enabled_layer_count = 0;
-    demo->is_minimized = false;
     demo->cmd_pool = VK_NULL_HANDLE;
 
     err = load_vulkan_library();
@@ -4483,7 +4608,7 @@ static void demo_select_physical_device(struct demo *demo) {
 
                 // Continue next gpu if this gpu does not support the surface.
                 VkBool32 supported = VK_FALSE;
-                VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(physical_devices[i], 0, demo->surface, &supported);
+                VkResult result = vkGetPhysicalDeviceSurfaceSupportKHR(physical_devices[i], 0, demo->swapchains[0].surface, &supported);
                 if (result != VK_SUCCESS || !supported) continue;
 
                 int priority = 0;
@@ -4683,7 +4808,7 @@ static void demo_create_device(struct demo *demo) {
     load_vulkan_device_functions(demo->device);
 }
 
-static void demo_create_surface(struct demo *demo) {
+static void demo_create_surface(struct demo *demo, PerSwapchain *sc) {
     VkResult U_ASSERT_ONLY err = VK_SUCCESS;
 
 // Create a WSI surface for the window:
@@ -4694,9 +4819,9 @@ static void demo_create_surface(struct demo *demo) {
         win32_createInfo.pNext = NULL;
         win32_createInfo.flags = 0;
         win32_createInfo.hinstance = demo->connection;
-        win32_createInfo.hwnd = demo->window;
+        win32_createInfo.hwnd = sc->window;
 
-        err = vkCreateWin32SurfaceKHR(demo->inst, &win32_createInfo, NULL, &demo->surface);
+        err = vkCreateWin32SurfaceKHR(demo->inst, &win32_createInfo, NULL, &sc->surface);
     }
 #endif
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR)
@@ -4708,7 +4833,7 @@ static void demo_create_surface(struct demo *demo) {
         wayland_createInfo.display = demo->wayland_display;
         wayland_createInfo.surface = demo->window;
 
-        err = vkCreateWaylandSurfaceKHR(demo->inst, &wayland_createInfo, NULL, &demo->surface);
+        err = vkCreateWaylandSurfaceKHR(demo->inst, &wayland_createInfo, NULL, &sc->surface);
     }
 #endif
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
@@ -4719,7 +4844,7 @@ static void demo_create_surface(struct demo *demo) {
         android_createInfo.flags = 0;
         android_createInfo.window = (struct ANativeWindow *)(demo->window);
 
-        err = vkCreateAndroidSurfaceKHR(demo->inst, &android_createInfo, NULL, &demo->surface);
+        err = vkCreateAndroidSurfaceKHR(demo->inst, &android_createInfo, NULL, &sc->surface);
     }
 #endif
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
@@ -4731,7 +4856,7 @@ static void demo_create_surface(struct demo *demo) {
         xlib_createInfo.dpy = demo->xlib_display;
         xlib_createInfo.window = demo->xlib_window;
 
-        err = vkCreateXlibSurfaceKHR(demo->inst, &xlib_createInfo, NULL, &demo->surface);
+        err = vkCreateXlibSurfaceKHR(demo->inst, &xlib_createInfo, NULL, &sc->surface);
     }
 #endif
 #if defined(VK_USE_PLATFORM_XCB_KHR)
@@ -4743,7 +4868,7 @@ static void demo_create_surface(struct demo *demo) {
         xcb_createInfo.connection = demo->connection;
         xcb_createInfo.window = demo->xcb_window;
 
-        err = vkCreateXcbSurfaceKHR(demo->inst, &xcb_createInfo, NULL, &demo->surface);
+        err = vkCreateXcbSurfaceKHR(demo->inst, &xcb_createInfo, NULL, &sc->surface);
     }
 #endif
 #if defined(VK_USE_PLATFORM_DIRECTFB_EXT)
@@ -4755,13 +4880,13 @@ static void demo_create_surface(struct demo *demo) {
         directfb_createInfo.dfb = demo->dfb;
         directfb_createInfo.surface = demo->directfb_window;
 
-        err = vkCreateDirectFBSurfaceEXT(demo->inst, &directfb_createInfo, NULL, &demo->surface);
+        err = vkCreateDirectFBSurfaceEXT(demo->inst, &directfb_createInfo, NULL, &sc->surface);
     }
 
 #endif
 #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
     if (demo->wsi_platform == WSI_PLATFORM_DISPLAY) {
-        err = demo_create_display_surface(demo);
+        err = demo_create_display_surface(demo, sc);
     }
 #endif
 #if defined(VK_USE_PLATFORM_METAL_EXT)
@@ -4772,7 +4897,7 @@ static void demo_create_surface(struct demo *demo) {
         metal_createInfo.flags = 0;
         metal_createInfo.pLayer = demo->caMetalLayer;
 
-        err = vkCreateMetalSurfaceEXT(demo->inst, &metal_createInfo, NULL, &demo->surface);
+        err = vkCreateMetalSurfaceEXT(demo->inst, &metal_createInfo, NULL, &sc->surface);
     }
 #endif
 #if defined(VK_USE_PLATFORM_SCREEN_QNX)
@@ -4784,7 +4909,7 @@ static void demo_create_surface(struct demo *demo) {
         qnx_createInfo.context = demo->screen_context;
         qnx_createInfo.window = demo->screen_window;
 
-        err = vkCreateScreenSurfaceQNX(demo->inst, &qnx_createInfo, NULL, &demo->surface);
+        err = vkCreateScreenSurfaceQNX(demo->inst, &qnx_createInfo, NULL, &sc->surface);
     }
 #endif
     assert(!err);
@@ -4809,13 +4934,13 @@ static VkSurfaceFormatKHR pick_surface_format(const VkSurfaceFormatKHR *surfaceF
     return surfaceFormats[0];
 }
 
-static void demo_init_vk_swapchain(struct demo *demo) {
+static void demo_init_vk_swapchain(struct demo *demo, PerSwapchain *sc) {
     VkResult U_ASSERT_ONLY err;
 
     // Iterate over each queue to learn whether it supports presenting:
     VkBool32 *supportsPresent = (VkBool32 *)malloc(demo->queue_family_count * sizeof(VkBool32));
     for (uint32_t i = 0; i < demo->queue_family_count; i++) {
-        vkGetPhysicalDeviceSurfaceSupportKHR(demo->gpu, i, demo->surface, &supportsPresent[i]);
+        vkGetPhysicalDeviceSurfaceSupportKHR(demo->gpu, i, sc->surface, &supportsPresent[i]);
     }
 
     // Search for a graphics and a present queue in the array of queue
@@ -4869,20 +4994,20 @@ static void demo_init_vk_swapchain(struct demo *demo) {
 
     // Get the list of VkFormat's that are supported:
     uint32_t formatCount;
-    err = vkGetPhysicalDeviceSurfaceFormatsKHR(demo->gpu, demo->surface, &formatCount, NULL);
+    err = vkGetPhysicalDeviceSurfaceFormatsKHR(demo->gpu, sc->surface, &formatCount, NULL);
     assert(!err);
     VkSurfaceFormatKHR *surfFormats = (VkSurfaceFormatKHR *)malloc(formatCount * sizeof(VkSurfaceFormatKHR));
-    err = vkGetPhysicalDeviceSurfaceFormatsKHR(demo->gpu, demo->surface, &formatCount, surfFormats);
+    err = vkGetPhysicalDeviceSurfaceFormatsKHR(demo->gpu, sc->surface, &formatCount, surfFormats);
     assert(!err);
     VkSurfaceFormatKHR surfaceFormat = pick_surface_format(surfFormats, formatCount);
+    // Store format/color_space on both demo (for render pass) and sc (for swapchain create)
     demo->format = surfaceFormat.format;
     demo->color_space = surfaceFormat.colorSpace;
+    sc->format = demo->format;
+    sc->color_space = demo->color_space;
     free(surfFormats);
 
     demo->quit = false;
-    demo->curFrame = 0;
-
-    demo->first_swapchain_frame = true;
 
     // Get Memory information and properties
     vkGetPhysicalDeviceMemoryProperties(demo->gpu, &demo->memory_properties);
@@ -4987,6 +5112,19 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             demo->test_shutdown_hang = true;
             continue;
         }
+        if (strcmp(argv[i], "--swapchain_count") == 0 && i < argc - 1) {
+            demo->swapchain_count = (uint32_t)atoi(argv[i + 1]);
+            if (demo->swapchain_count < 1 || demo->swapchain_count > MAX_SWAPCHAIN_COUNT) {
+                ERR_EXIT("--swapchain_count must be 1..8", "User Error");
+            }
+            i++;
+            continue;
+        }
+        if (strcmp(argv[i], "--swapchain_ops") == 0 && i < argc - 1) {
+            demo->swapchain_ops_str = _strdup(argv[i + 1]);
+            i++;
+            continue;
+        }
         if ((strcmp(argv[i], "--wsi") == 0) && (i < argc - 1)) {
             size_t argc_len = strlen(argv[i + 1]);
             for (size_t argc_i = 0; argc_i < argc_len; argc_i++) {
@@ -5077,6 +5215,8 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--force_errors]\n"
             "\t[--stupid_transition]\n"
             "\t[--test_shutdown_hang]\n"
+            "\t[--swapchain_count <N>]\n"
+            "\t[--swapchain_ops <ops0,ops1,...>]  (default: nth prime per swapchain)\n"
             "\t[--wsi <%s>]\n"
             "\t<present_mode_enum>\n"
             "\t\tVK_PRESENT_MODE_IMMEDIATE_KHR = %d\n"
@@ -5104,10 +5244,11 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
 
     demo->initialized = false;
 
+    // Default swapchain_count to 1 if not set by CLI
+    if (demo->swapchain_count == 0) demo->swapchain_count = 1;
+
     demo_init_vk(demo);
 
-    demo->spin_angle = 4.0f;
-    demo->spin_increment = 0.2f;
     demo->pause = false;
 
     mat4x4_perspective(demo->projection_matrix, (float)degreesToRadians(45.0f), 1.0f, 0.1f, 100.0f);
@@ -5115,6 +5256,31 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
     mat4x4_identity(demo->model_matrix);
 
     demo->projection_matrix[1][1] *= -1;  // Flip projection matrix from GL to Vulkan orientation.
+
+    // Initialize per-swapchain state
+    for (uint32_t i = 0; i < demo->swapchain_count; i++) {
+        demo->swapchains[i].index        = i;
+        demo->swapchains[i].demo         = demo;
+        demo->swapchains[i].width        = demo->width;
+        demo->swapchains[i].height       = demo->height;
+        demo->swapchains[i].presentMode  = demo->presentMode;
+        demo->swapchains[i].frameCount   = demo->frameCount;
+        demo->swapchains[i].curFrame     = 0;
+        demo->swapchains[i].spin_angle   = 4.0f;
+        demo->swapchains[i].spin_increment = 0.2f;
+        mat4x4_identity(demo->swapchains[i].model_matrix);
+        demo->swapchains[i].ops_per_turn = nth_prime(i);  // default: 2, 3, 5, 7, 11, ...
+    }
+
+    // Override ops_per_turn with --swapchain_ops if provided
+    if (demo->swapchain_ops_str) {
+        char *tok = strtok(demo->swapchain_ops_str, ",");
+        for (uint32_t i = 0; i < demo->swapchain_count && tok; i++, tok = strtok(NULL, ",")) {
+            demo->swapchains[i].ops_per_turn = (uint32_t)atoi(tok);
+        }
+        free(demo->swapchain_ops_str);
+        demo->swapchain_ops_str = NULL;
+    }
 }
 
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
@@ -5174,10 +5340,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
 
     demo.connection = hInstance;
     strncpy(demo.name, "Vulkan Cube", APP_NAME_STR_LEN);
-    demo_create_window(&demo);
-    demo_create_surface(&demo);
+
+    // Create all windows
+    for (uint32_t i = 0; i < demo.swapchain_count; i++) {
+        snprintf(demo.swapchains[i].name, APP_NAME_STR_LEN, "Vulkan Cube %u", i);
+        demo_create_window(&demo, &demo.swapchains[i]);
+    }
+
+    // Create first surface for device/format selection
+    demo_create_surface(&demo, &demo.swapchains[0]);
     demo_select_physical_device(&demo);
-    demo_init_vk_swapchain(&demo);
+    demo_init_vk_swapchain(&demo, &demo.swapchains[0]);
+
+    // Create remaining surfaces and copy format/color_space from the first
+    for (uint32_t i = 1; i < demo.swapchain_count; i++) {
+        demo_create_surface(&demo, &demo.swapchains[i]);
+        demo.swapchains[i].format      = demo.format;
+        demo.swapchains[i].color_space = demo.color_space;
+    }
 
     demo_prepare(&demo);
 
@@ -5203,7 +5383,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
-        RedrawWindow(demo.window, NULL, NULL, RDW_INTERNALPAINT);
+        // Round-robin rendering: each swapchain renders ops_per_turn frames per loop iteration
+        for (uint32_t i = 0; i < demo.swapchain_count && !done; i++) {
+            PerSwapchain *sc = &demo.swapchains[i];
+            for (uint32_t op = 0; op < sc->ops_per_turn && !done; op++) {
+                demo_run(&demo, sc);
+                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
+                    done = true;
+                }
+            }
+        }
     }
 
     demo_cleanup(&demo);
@@ -5216,11 +5405,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
 static void demo_main(struct demo *demo, void *caMetalLayer, int argc, const char *argv[]) {
     demo_init(demo, argc, (char **)argv);
     demo->caMetalLayer = caMetalLayer;
-    demo_create_surface(demo);
+    demo_create_surface(demo, &demo->swapchains[0]);
     demo_select_physical_device(demo);
-    demo_init_vk_swapchain(demo);
+    demo_init_vk_swapchain(demo, &demo->swapchains[0]);
     demo_prepare(demo);
-    demo->spin_angle = 0.4f;
+    demo->swapchains[0].spin_angle = 0.4f;
 }
 
 #endif
@@ -5269,9 +5458,9 @@ static void processCommand(struct android_app *app, int32_t cmd) {
                 for (int i = 0; i < argc; i++) free(argv[i]);
 
                 demo.window = (void *)app->window;
-                demo_create_surface(&demo);
+                demo_create_surface(&demo, &demo.swapchains[0]);
                 demo_select_physical_device(&demo);
-                demo_init_vk_swapchain(&demo);
+                demo_init_vk_swapchain(&demo, &demo.swapchains[0]);
                 demo_prepare(&demo);
             }
             break;
@@ -5306,7 +5495,7 @@ void android_main(struct android_app *app) {
                 return;
             }
         }
-        if (demo.initialized && demo.swapchain_ready && active) {
+        if (demo.initialized && demo.swapchains[0].swapchain_ready && active) {
             demo_run(&demo);
         }
     }
@@ -5356,12 +5545,12 @@ int main(int argc, char **argv) {
             break;
 #endif
     }
-    demo_create_surface(&demo);
+    demo_create_surface(&demo, &demo.swapchains[0]);
     if (demo.wsi_platform != WSI_PLATFORM_DISPLAY) {
         demo_select_physical_device(&demo);
     }
 
-    demo_init_vk_swapchain(&demo);
+    demo_init_vk_swapchain(&demo, &demo.swapchains[0]);
 
     demo_prepare(&demo);
 
