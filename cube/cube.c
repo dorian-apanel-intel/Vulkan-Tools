@@ -480,7 +480,9 @@ struct PerSwapchain {
     uint32_t last_early_id;
     uint32_t last_late_id;
 
-    uint32_t ops_per_turn;  /* API ops before yielding turn to next swapchain */
+    uint32_t ops_per_turn;  /* Vulkan ops (wait/acquire/submit/present) per outer-loop turn */
+    uint32_t draw_op_state; /* 0=wait_fence 1=acquire 2=submit 3=present */
+    uint32_t pending_swapchain_image_index; /* saved between acquire and present states */
     uint32_t index;         /* 0 .. swapchain_count-1 */
 
     struct demo *demo;      /* back-pointer to shared state */
@@ -1218,33 +1220,231 @@ void DemoUpdateTargetIPD(struct demo *demo, PerSwapchain *sc) {
     }
 }
 
-static void demo_draw(struct demo *demo, PerSwapchain *sc) {
+// Execute one Vulkan op for sc and advance draw_op_state.
+// State machine: 0=vkWaitForFences, 1=vkAcquireNextImageKHR, 2=vkQueueSubmit, 3=vkQueuePresentKHR.
+// Returns true when state 3 (present) completes, i.e. a full frame is done.
+static bool demo_draw(struct demo *demo, PerSwapchain *sc) {
     // Don't draw if initialization isn't complete, if the swapchain became outdated, or if the window is minimized
     if (!demo->initialized || !sc->swapchain_ready || sc->is_minimized) {
-        return;
+        return false;
     }
 
-    VkResult U_ASSERT_ONLY err;
+    VkResult err;
+    SubmissionResources *current_submission = &sc->submission_resources[sc->current_submission_index];
 
-    SubmissionResources current_submission = sc->submission_resources[sc->current_submission_index];
+    switch (sc->draw_op_state) {
 
-    // Ensure no more than FRAME_LAG renderings are outstanding
-    vkWaitForFences(demo->device, 1, &current_submission.fence, VK_TRUE, UINT64_MAX);
+    case 0:  // vkWaitForFences — ensure no more than FRAME_LAG renderings are outstanding
+        vkWaitForFences(demo->device, 1, &current_submission->fence, VK_TRUE, UINT64_MAX);
+        sc->draw_op_state = 1;
+        return false;
 
-    uint32_t current_swapchain_image_index;
-    do {
-        // Get the index of the next available swapchain image:
-        err = vkAcquireNextImageKHR(demo->device, sc->swapchain, UINT64_MAX, current_submission.image_acquired_semaphore,
-                                    VK_NULL_HANDLE, &current_swapchain_image_index);
+    case 1: {  // vkAcquireNextImageKHR + CPU prep (update buffer, build cmd)
+        do {
+            err = vkAcquireNextImageKHR(demo->device, sc->swapchain, UINT64_MAX,
+                                        current_submission->image_acquired_semaphore,
+                                        VK_NULL_HANDLE, &sc->pending_swapchain_image_index);
+            if (err == VK_ERROR_OUT_OF_DATE_KHR) {
+                demo_resize(demo, sc);
+            } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
+                vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
+                demo_create_surface(demo, sc);
+                demo_resize(demo, sc);
+            } else if (err != VK_SUBOPTIMAL_KHR) {
+                assert(!err);
+            }
+            if (!sc->swapchain_ready) return false;
+        } while (err != VK_SUCCESS && err != VK_SUBOPTIMAL_KHR);
+
+        SwapchainImageResources *current_resource = &sc->swapchain_resources[sc->pending_swapchain_image_index];
+
+        demo_update_data_buffer(demo, sc, current_submission->uniform_memory_ptr);
+
+        if (demo->VK_GOOGLE_display_timing_enabled) {
+            DemoUpdateTargetIPD(demo, sc);
+        }
+
+        demo_draw_build_cmd(demo, sc, current_submission, current_resource);
+
+        if (demo->separate_present_queue) {
+            demo_build_image_ownership_cmd(demo, sc, current_submission, current_resource);
+        }
+
+        sc->draw_op_state = 2;
+        return false;
+    }
+
+    case 2: {  // vkQueueSubmit
+        SwapchainImageResources *current_resource = &sc->swapchain_resources[sc->pending_swapchain_image_index];
+
+        // Only reset right before submitting so we can't deadlock on an un-signalled fence that has nothing submitted to it
+        vkResetFences(demo->device, 1, &current_submission->fence);
+
+        VkPipelineStageFlags pipe_stage_flags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo submit_info = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = NULL,
+            .pWaitDstStageMask = &pipe_stage_flags,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &current_submission->image_acquired_semaphore,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &current_submission->cmd,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &current_resource->draw_complete_semaphore,
+        };
+        err = vkQueueSubmit(demo->graphics_queue, 1, &submit_info, current_submission->fence);
+        assert(!err);
+
+        if (demo->separate_present_queue) {
+            // Change image ownership to the present queue before presenting
+            pipe_stage_flags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            submit_info.pWaitSemaphores = &current_resource->draw_complete_semaphore;
+            submit_info.pCommandBuffers = &current_submission->graphics_to_present_cmd;
+            submit_info.pSignalSemaphores = &current_resource->image_ownership_semaphore;
+            VkFence nullFence = VK_NULL_HANDLE;
+            err = vkQueueSubmit(demo->present_queue, 1, &submit_info, nullFence);
+            assert(!err);
+        }
+
+        sc->draw_op_state = 3;
+        return false;
+    }
+
+    case 3: {  // vkQueuePresentKHR
+        SwapchainImageResources *current_resource = &sc->swapchain_resources[sc->pending_swapchain_image_index];
+
+        VkPresentInfoKHR present = {
+            .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = NULL,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = demo->separate_present_queue ? &current_resource->image_ownership_semaphore
+                                                            : &current_resource->draw_complete_semaphore,
+            .swapchainCount = 1,
+            .pSwapchains = &sc->swapchain,
+            .pImageIndices = &sc->pending_swapchain_image_index,
+        };
+
+        VkRectLayerKHR rect;
+        VkPresentRegionKHR region;
+        VkPresentRegionsKHR regions;
+        if (demo->VK_KHR_incremental_present_enabled) {
+            uint32_t eighthOfWidth = sc->width / 8;
+            uint32_t eighthOfHeight = sc->height / 8;
+            if (sc->first_swapchain_frame) {
+                rect.offset.x = 0;
+                rect.offset.y = 0;
+                rect.extent.width = sc->width;
+                rect.extent.height = sc->height;
+            } else {
+                rect.offset.x = eighthOfWidth;
+                rect.offset.y = eighthOfHeight;
+                rect.extent.width = eighthOfWidth * 6;
+                rect.extent.height = eighthOfHeight * 6;
+            }
+            rect.layer = 0;
+            region.rectangleCount = 1;
+            region.pRectangles = &rect;
+            regions.sType = VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR;
+            regions.pNext = present.pNext;
+            regions.swapchainCount = present.swapchainCount;
+            regions.pRegions = &region;
+            present.pNext = &regions;
+        }
+
+        VkPresentTimesInfoGOOGLE present_time;
+        VkPresentTimeGOOGLE ptime;
+        if (demo->VK_GOOGLE_display_timing_enabled) {
+            if (sc->prev_desired_present_time == 0) {
+                uint64_t curtime = getTimeInNanoseconds();
+                ptime.desiredPresentTime = curtime ? curtime + (sc->target_IPD >> 1) : 0;
+            } else {
+                ptime.desiredPresentTime = sc->prev_desired_present_time + sc->target_IPD;
+            }
+            ptime.presentID = sc->next_present_id++;
+            sc->prev_desired_present_time = ptime.desiredPresentTime;
+            present_time = (VkPresentTimesInfoGOOGLE){
+                .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
+                .pNext = present.pNext,
+                .swapchainCount = present.swapchainCount,
+                .pTimes = &ptime,
+            };
+            present.pNext = &present_time;
+        }
+
+        err = vkQueuePresentKHR(demo->present_queue, &present);
+        sc->current_submission_index = (sc->current_submission_index + 1) % FRAME_LAG;
+        sc->first_swapchain_frame = false;
+
+        // Perform stupid transition: PRESENT_SRC -> COLOR_ATTACHMENT -> PRESENT_SRC if requested
+        if (demo->stupid_transition && err == VK_SUCCESS) {
+            const VkCommandBufferBeginInfo cmd_begin_info = {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                .pNext = NULL,
+                .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                .pInheritanceInfo = NULL,
+            };
+            VkResult begin_err = vkBeginCommandBuffer(current_submission->stupid_transition_cmd, &cmd_begin_info);
+            assert(!begin_err);
+
+            VkImageMemoryBarrier barrier1 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = NULL,
+                .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = current_resource->image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+            };
+            vkCmdPipelineBarrier(current_submission->stupid_transition_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &barrier1);
+
+            VkImageMemoryBarrier barrier2 = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .pNext = NULL,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = current_resource->image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+            };
+            vkCmdPipelineBarrier(current_submission->stupid_transition_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &barrier2);
+
+            VkResult end_err = vkEndCommandBuffer(current_submission->stupid_transition_cmd);
+            assert(!end_err);
+
+            VkSubmitInfo transition_submit = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .pNext = NULL,
+                .waitSemaphoreCount = 0,
+                .pWaitSemaphores = NULL,
+                .pWaitDstStageMask = NULL,
+                .commandBufferCount = 1,
+                .pCommandBuffers = &current_submission->stupid_transition_cmd,
+                .signalSemaphoreCount = 0,
+                .pSignalSemaphores = NULL,
+            };
+            VkQueue transition_queue = demo->separate_present_queue ? demo->present_queue : demo->graphics_queue;
+            VkResult submit_err = vkQueueSubmit(transition_queue, 1, &transition_submit, VK_NULL_HANDLE);
+            assert(!submit_err);
+        }
 
         if (err == VK_ERROR_OUT_OF_DATE_KHR) {
-            // sc->swapchain is out of date (e.g. the window was resized) and
-            // must be recreated:
             demo_resize(demo, sc);
         } else if (err == VK_SUBOPTIMAL_KHR) {
-            // sc->swapchain is not as optimal as it could be, but the platform's
-            // presentation engine will still present the image correctly.
-            break;
+            VkSurfaceCapabilitiesKHR surfCapabilities;
+            err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, sc->surface, &surfCapabilities);
+            assert(!err);
+            if (surfCapabilities.currentExtent.width != (uint32_t)sc->width ||
+                surfCapabilities.currentExtent.height != (uint32_t)sc->height) {
+                demo_resize(demo, sc);
+            }
         } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
             vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
             demo_create_surface(demo, sc);
@@ -1253,245 +1453,13 @@ static void demo_draw(struct demo *demo, PerSwapchain *sc) {
             assert(!err);
         }
 
-        // Stop drawing if we resized but didn't successfully create a new swapchain.
-        if (!sc->swapchain_ready) {
-            return;
-        }
-    } while (err != VK_SUCCESS);
-
-    SwapchainImageResources current_swapchain_resource = sc->swapchain_resources[current_swapchain_image_index];
-
-    demo_update_data_buffer(demo, sc, current_submission.uniform_memory_ptr);
-
-    if (demo->VK_GOOGLE_display_timing_enabled) {
-        // Look at what happened to previous presents, and make appropriate
-        // adjustments in timing:
-        DemoUpdateTargetIPD(demo, sc);
-
-        // Note: a real application would position its geometry to that it's in
-        // the correct locatoin for when the next image is presented.  It might
-        // also wait, so that there's less latency between any input and when
-        // the next image is rendered/presented.  This demo program is so
-        // simple that it doesn't do either of those.
+        sc->draw_op_state = 0;
+        return true;  // full frame completed
     }
 
-    demo_draw_build_cmd(demo, sc, &current_submission, &current_swapchain_resource);
-
-    if (demo->separate_present_queue) {
-        demo_build_image_ownership_cmd(demo, sc, &current_submission, &current_swapchain_resource);
-    }
-
-    // Only reset right before submitting so we can't deadlock on an un-signalled fence that has nothing submitted to it
-    vkResetFences(demo->device, 1, &current_submission.fence);
-
-    // Wait for the image acquired semaphore to be signaled to ensure
-    // that the image won't be rendered to until the presentation
-    // engine has fully released ownership to the application, and it is
-    // okay to render to the image.
-    VkPipelineStageFlags pipe_stage_flags;
-    VkSubmitInfo submit_info;
-    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit_info.pNext = NULL;
-    pipe_stage_flags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    submit_info.pWaitDstStageMask = &pipe_stage_flags;
-    submit_info.waitSemaphoreCount = 1;
-    submit_info.pWaitSemaphores = &current_submission.image_acquired_semaphore;
-    submit_info.commandBufferCount = 1;
-    submit_info.pCommandBuffers = &current_submission.cmd;
-    submit_info.signalSemaphoreCount = 1;
-    submit_info.pSignalSemaphores = &current_swapchain_resource.draw_complete_semaphore;
-    err = vkQueueSubmit(demo->graphics_queue, 1, &submit_info, current_submission.fence);
-    assert(!err);
-
-    if (demo->separate_present_queue) {
-        // If we are using separate queues, change image ownership to the
-        // present queue before presenting, waiting for the draw complete
-        // semaphore and signalling the ownership released semaphore when finished
-        VkFence nullFence = VK_NULL_HANDLE;
-        pipe_stage_flags = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        submit_info.waitSemaphoreCount = 1;
-        submit_info.pWaitSemaphores = &current_swapchain_resource.draw_complete_semaphore;
-        submit_info.commandBufferCount = 1;
-        submit_info.pCommandBuffers = &current_submission.graphics_to_present_cmd;
-        submit_info.signalSemaphoreCount = 1;
-        submit_info.pSignalSemaphores = &current_swapchain_resource.image_ownership_semaphore;
-        err = vkQueueSubmit(demo->present_queue, 1, &submit_info, nullFence);
-        assert(!err);
-    }
-
-    // If we are using separate queues we have to wait for image ownership,
-    // otherwise wait for draw complete
-    VkPresentInfoKHR present = {
-        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = NULL,
-        .waitSemaphoreCount = 1,
-        .pWaitSemaphores = (demo->separate_present_queue) ? &current_swapchain_resource.image_ownership_semaphore
-                                                          : &current_swapchain_resource.draw_complete_semaphore,
-        .swapchainCount = 1,
-        .pSwapchains = &sc->swapchain,
-        .pImageIndices = &current_swapchain_image_index,
-    };
-
-    VkRectLayerKHR rect;
-    VkPresentRegionKHR region;
-    VkPresentRegionsKHR regions;
-    if (demo->VK_KHR_incremental_present_enabled) {
-        // If using VK_KHR_incremental_present, we provide a hint of the region
-        // that contains changed content relative to the previously-presented
-        // image.  The implementation can use this hint in order to save
-        // work/power (by only copying the region in the hint).  The
-        // implementation is free to ignore the hint though, and so we must
-        // ensure that the entire image has the correctly-drawn content.
-        uint32_t eighthOfWidth = sc->width / 8;
-        uint32_t eighthOfHeight = sc->height / 8;
-
-        if (sc->first_swapchain_frame) {
-            rect.offset.x = 0;
-            rect.offset.y = 0;
-            rect.extent.width = sc->width;
-            rect.extent.height = sc->height;
-        } else {
-            rect.offset.x = eighthOfWidth;
-            rect.offset.y = eighthOfHeight;
-            rect.extent.width = eighthOfWidth * 6;
-            rect.extent.height = eighthOfHeight * 6;
-        }
-        rect.layer = 0;
-
-        region.rectangleCount = 1;
-        region.pRectangles = &rect;
-
-        regions.sType = VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR;
-        regions.pNext = present.pNext;
-        regions.swapchainCount = present.swapchainCount;
-        regions.pRegions = &region;
-        present.pNext = &regions;
-    }
-
-    VkPresentTimesInfoGOOGLE present_time;
-    VkPresentTimeGOOGLE ptime;
-    if (demo->VK_GOOGLE_display_timing_enabled) {
-        if (sc->prev_desired_present_time == 0) {
-            // This must be the first present for this swapchain.
-            //
-            // We don't know where we are relative to the presentation engine's
-            // display's refresh cycle.  We also don't know how long rendering
-            // takes.  Let's make a grossly-simplified assumption that the
-            // desiredPresentTime should be half way between now and
-            // now+target_IPD.  We will adjust over time.
-            uint64_t curtime = getTimeInNanoseconds();
-            if (curtime == 0) {
-                // Since we didn't find out the current time, don't give a
-                // desiredPresentTime:
-                ptime.desiredPresentTime = 0;
-            } else {
-                ptime.desiredPresentTime = curtime + (sc->target_IPD >> 1);
-            }
-        } else {
-            ptime.desiredPresentTime = (sc->prev_desired_present_time + sc->target_IPD);
-        }
-        ptime.presentID = sc->next_present_id++;
-        sc->prev_desired_present_time = ptime.desiredPresentTime;
-
-        present_time = (VkPresentTimesInfoGOOGLE){
-            .sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE,
-            .pNext = present.pNext,
-            .swapchainCount = present.swapchainCount,
-            .pTimes = &ptime,
-        };
-
-        present.pNext = &present_time;
-    }
-
-    err = vkQueuePresentKHR(demo->present_queue, &present);
-    sc->current_submission_index += 1;
-    sc->current_submission_index %= FRAME_LAG;
-    sc->first_swapchain_frame = false;
-
-    // Perform stupid transition: PRESENT_SRC -> COLOR_ATTACHMENT -> PRESENT_SRC if requested
-    if (demo->stupid_transition && err == VK_SUCCESS) {
-        const VkCommandBufferBeginInfo cmd_begin_info = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .pNext = NULL,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-            .pInheritanceInfo = NULL,
-        };
-        VkResult begin_err = vkBeginCommandBuffer(current_submission.stupid_transition_cmd, &cmd_begin_info);
-        assert(!begin_err);
-
-        // First transition: PRESENT_SRC -> COLOR_ATTACHMENT_OPTIMAL
-        VkImageMemoryBarrier barrier1 = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = NULL,
-            .srcAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = current_swapchain_resource.image,
-            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-        };
-
-        vkCmdPipelineBarrier(current_submission.stupid_transition_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &barrier1);
-
-        // Second transition: COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC
-        VkImageMemoryBarrier barrier2 = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = NULL,
-            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-            .image = current_swapchain_resource.image,
-            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-        };
-
-        vkCmdPipelineBarrier(current_submission.stupid_transition_cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &barrier2);
-
-        VkResult end_err = vkEndCommandBuffer(current_submission.stupid_transition_cmd);
-        assert(!end_err);
-
-        VkSubmitInfo transition_submit = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .pNext = NULL,
-            .waitSemaphoreCount = 0,
-            .pWaitSemaphores = NULL,
-            .pWaitDstStageMask = NULL,
-            .commandBufferCount = 1,
-            .pCommandBuffers = &current_submission.stupid_transition_cmd,
-            .signalSemaphoreCount = 0,
-            .pSignalSemaphores = NULL,
-        };
-
-        VkQueue transition_queue = demo->separate_present_queue ? demo->present_queue : demo->graphics_queue;
-        VkResult submit_err = vkQueueSubmit(transition_queue, 1, &transition_submit, VK_NULL_HANDLE);
-        assert(!submit_err);
-    }
-
-    if (err == VK_ERROR_OUT_OF_DATE_KHR) {
-        // sc->swapchain is out of date (e.g. the window was resized) and
-        // must be recreated:
-        demo_resize(demo, sc);
-    } else if (err == VK_SUBOPTIMAL_KHR) {
-        // SUBOPTIMAL could be due to a resize
-        VkSurfaceCapabilitiesKHR surfCapabilities;
-        err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, sc->surface, &surfCapabilities);
-        assert(!err);
-        if (surfCapabilities.currentExtent.width != (uint32_t)sc->width ||
-            surfCapabilities.currentExtent.height != (uint32_t)sc->height) {
-            demo_resize(demo, sc);
-        }
-    } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
-        vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
-        demo_create_surface(demo, sc);
-        demo_resize(demo, sc);
-    } else {
-        assert(!err);
+    default:
+        assert(false && "invalid draw_op_state");
+        return false;
     }
 }
 
@@ -3004,12 +2972,12 @@ struct demo demo;
 static void demo_run(struct demo *demo, PerSwapchain *sc) {
     if (!demo->initialized || !sc->swapchain_ready) return;
 
-    demo_draw(demo, sc);
-    if (!sc->is_minimized) {
+    bool frame_complete = demo_draw(demo, sc);
+    if (frame_complete && !sc->is_minimized) {
         sc->curFrame++;
-    }
-    if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
-        PostQuitMessage(validation_error);
+        if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
+            PostQuitMessage(validation_error);
+        }
     }
 }
 
@@ -3219,11 +3187,10 @@ static void demo_run_xlib(struct demo *demo) {
             demo_handle_xlib_event(demo, &event);
         }
         if (demo->initialized && sc->swapchain_ready) {
-            demo_draw(demo, sc);
-            if (!sc->is_minimized) {
+            if (demo_draw(demo, sc) && !sc->is_minimized) {
                 sc->curFrame++;
+                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
             }
-            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
         }
     }
 }
@@ -3290,11 +3257,10 @@ static void demo_run_xcb(struct demo *demo) {
             event = xcb_poll_for_event(demo->connection);
         }
         if (demo->initialized && sc->swapchain_ready) {
-            demo_draw(demo, sc);
-            if (!sc->is_minimized) {
+            if (demo_draw(demo, sc) && !sc->is_minimized) {
                 sc->curFrame++;
+                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
             }
-            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
         }
     }
 }
@@ -3362,11 +3328,10 @@ static void demo_run(struct demo *demo) {
             // Pump events
             wl_display_dispatch_pending(demo->wayland_display);
             if (demo->initialized && sc->swapchain_ready) {
-                demo_draw(demo, sc);
-                if (!sc->is_minimized) {
+                if (demo_draw(demo, sc) && !sc->is_minimized) {
                     sc->curFrame++;
+                    if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
                 }
-                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
             }
         }
     }
@@ -3518,11 +3483,10 @@ static void demo_run_directfb(struct demo *demo) {
         } else {
             if (!demo->event_buffer->GetEvent(demo->event_buffer, DFB_EVENT(&event))) demo_handle_directfb_event(demo, &event);
             if (demo->initialized && sc->swapchain_ready) {
-                demo_draw(demo, sc);
-                if (!sc->is_minimized) {
+                if (demo_draw(demo, sc) && !sc->is_minimized) {
                     sc->curFrame++;
+                    if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
                 }
-                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) demo->quit = true;
             }
         }
     }
@@ -3533,8 +3497,7 @@ static void demo_run(struct demo *demo) {
     PerSwapchain *sc = &demo->swapchains[0];
     if (!demo->initialized || !sc->swapchain_ready) return;
 
-    demo_draw(demo, sc);
-    if (!sc->is_minimized) {
+    if (demo_draw(demo, sc) && !sc->is_minimized) {
         sc->curFrame++;
     }
 }
@@ -3544,12 +3507,11 @@ static void demo_run(struct demo *demo) {
     PerSwapchain *sc = &demo->swapchains[0];
     if (!demo->initialized || !sc->swapchain_ready) return;
 
-    demo_draw(demo, sc);
-    if (!sc->is_minimized) {
+    if (demo_draw(demo, sc) && !sc->is_minimized) {
         sc->curFrame++;
-    }
-    if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
-        demo->quit = TRUE;
+        if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
+            demo->quit = TRUE;
+        }
     }
 }
 #endif
@@ -3686,11 +3648,11 @@ static VkResult demo_create_display_surface(struct demo *demo, PerSwapchain *sc)
 static void demo_run_display(struct demo *demo) {
     PerSwapchain *sc = &demo->swapchains[0];
     while (!demo->quit) {
-        demo_draw(demo, sc);
-        sc->curFrame++;
-
-        if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
-            demo->quit = true;
+        if (demo_draw(demo, sc)) {
+            sc->curFrame++;
+            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
+                demo->quit = true;
+            }
         }
     }
 }
@@ -3793,12 +3755,11 @@ static void demo_run(struct demo *demo) {
 
         if (demo->pause || !demo->initialized || !sc->swapchain_ready) {
         } else {
-            demo_draw(demo, sc);
-            if (!sc->is_minimized) {
+            if (demo_draw(demo, sc) && !sc->is_minimized) {
                 sc->curFrame++;
-            }
-            if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
-                demo->quit = true;
+                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
+                    demo->quit = true;
+                }
             }
         }
     }
@@ -5270,6 +5231,8 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         demo->swapchains[i].spin_increment = 0.2f;
         mat4x4_identity(demo->swapchains[i].model_matrix);
         demo->swapchains[i].ops_per_turn = nth_prime(i);  // default: 2, 3, 5, 7, 11, ...
+        demo->swapchains[i].draw_op_state = 0;
+        demo->swapchains[i].pending_swapchain_image_index = 0;
     }
 
     // Override ops_per_turn with --swapchain_ops if provided
@@ -5383,14 +5346,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
             TranslateMessage(&msg);
             DispatchMessage(&msg);
         }
-        // Round-robin rendering: each swapchain renders ops_per_turn frames per loop iteration
+        // Round-robin: each swapchain gets ops_per_turn Vulkan ops (wait/acquire/submit/present) per iteration
         for (uint32_t i = 0; i < demo.swapchain_count && !done; i++) {
             PerSwapchain *sc = &demo.swapchains[i];
-            for (uint32_t op = 0; op < sc->ops_per_turn && !done; op++) {
+            for (uint32_t op = 0; op < sc->ops_per_turn; op++) {
                 demo_run(&demo, sc);
-                if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
-                    done = true;
-                }
             }
         }
     }
