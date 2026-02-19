@@ -620,8 +620,9 @@ struct demo {
 
     /* ---- Multi-swapchain ---- */
     PerSwapchain swapchains[MAX_SWAPCHAIN_COUNT];
-    uint32_t swapchain_count;   // default 1
-    char *swapchain_ops_str;    // raw --swapchain_ops string (temp, freed after init)
+    uint32_t swapchain_count;       // default 1
+    char *swapchain_ops_str;        // raw --swapchain_ops string (temp, freed after init)
+    uint64_t acquire_timeout_ns;    // timeout for vkAcquireNextImageKHR; default UINT64_MAX (infinite)
 
 };
 
@@ -1245,10 +1246,12 @@ static bool demo_draw(struct demo *demo, PerSwapchain *sc) {
 
     case 1: {  // vkAcquireNextImageKHR + CPU prep (update buffer, build cmd)
         do {
-            err = vkAcquireNextImageKHR(demo->device, sc->swapchain, UINT64_MAX,
+            err = vkAcquireNextImageKHR(demo->device, sc->swapchain, demo->acquire_timeout_ns,
                                         current_submission->image_acquired_semaphore,
                                         VK_NULL_HANDLE, &sc->pending_swapchain_image_index);
-            if (err == VK_ERROR_OUT_OF_DATE_KHR) {
+            if (err == VK_TIMEOUT) {
+                return false;  // no image yet; stay in state 1, retry next op call
+            } else if (err == VK_ERROR_OUT_OF_DATE_KHR) {
                 demo_resize(demo, sc);
             } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
                 vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
@@ -5064,6 +5067,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
     memset(demo, 0, sizeof(*demo));
     demo->presentMode = VK_PRESENT_MODE_FIFO_KHR;
     demo->frameCount = INT32_MAX;
+    demo->acquire_timeout_ns = UINT64_MAX;
     /* Autodetect suitable / best GPU by default */
     demo->gpu_number = -1;
     demo->width = 500;
@@ -5168,6 +5172,11 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             i++;
             continue;
         }
+        if (strcmp(argv[i], "--acquire_timeout") == 0 && i < argc - 1) {
+            demo->acquire_timeout_ns = strtoull(argv[i + 1], NULL, 10);
+            i++;
+            continue;
+        }
         if ((strcmp(argv[i], "--wsi") == 0) && (i < argc - 1)) {
             size_t argc_len = strlen(argv[i + 1]);
             for (size_t argc_i = 0; argc_i < argc_len; argc_i++) {
@@ -5260,6 +5269,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--test_shutdown_hang]\n"
             "\t[--swapchain_count <N>]\n"
             "\t[--swapchain_ops <ops0,ops1,...>]  (default: nth prime per swapchain)\n"
+            "\t[--acquire_timeout <nanoseconds>]  (default: UINT64_MAX = wait forever)\n"
             "\t[--wsi <%s>]\n"
             "\t<present_mode_enum>\n"
             "\t\tVK_PRESENT_MODE_IMMEDIATE_KHR = %d\n"
