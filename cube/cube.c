@@ -2945,6 +2945,21 @@ static void demo_resize(struct demo *demo, PerSwapchain *sc) {
     //
     // First, destroy the old swapchain and its associated resources, setting swapchain_ready to false to prevent draw from running
 
+    // Reset the draw state machine. If state 1 (acquire) completed but state 2 (submit)
+    // has not run yet (draw_op_state == 2), image_acquired_semaphore is signaled but
+    // unconsumed. Destroy and recreate it so the next acquire can signal it cleanly.
+    if (sc->draw_op_state == 2) {
+        SubmissionResources *sr = &sc->submission_resources[sc->current_submission_index];
+        vkDestroySemaphore(demo->device, sr->image_acquired_semaphore, NULL);
+        VkSemaphoreCreateInfo sem_info = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = NULL,
+            .flags = 0,
+        };
+        vkCreateSemaphore(demo->device, &sem_info, NULL, &sr->image_acquired_semaphore);
+    }
+    sc->draw_op_state = 0;
+
     if (sc->swapchain_ready) {
         sc->swapchain_ready = false;
         vkDeviceWaitIdle(demo->device);
