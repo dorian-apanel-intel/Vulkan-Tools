@@ -5322,7 +5322,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         demo->swapchains[i].spin_angle   = 4.0f;
         demo->swapchains[i].spin_increment = 0.2f;
         mat4x4_identity(demo->swapchains[i].model_matrix);
-        demo->swapchains[i].ops_per_turn = nth_prime(i);  // default: 2, 3, 5, 7, 11, ...
+        demo->swapchains[i].ops_per_turn = (i == 0) ? 1 : nth_prime(i - 1);  // default: 1, 2, 3, 5, 7, 11, ...
         demo->swapchains[i].draw_op_state = 0;
         demo->swapchains[i].pending_swapchain_image_index = 0;
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
