@@ -5268,7 +5268,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--stupid_transition]\n"
             "\t[--test_shutdown_hang]\n"
             "\t[--swapchain_count <N>]\n"
-            "\t[--swapchain_ops <ops0,ops1,...>]  (default: nth prime per swapchain)\n"
+            "\t[--swapchain_ops <ops0,ops1,...>]  (default: 1, 2, 3, 5, 7, 11, ... per swapchain)\n"
             "\t[--acquire_timeout <nanoseconds>]  (default: UINT64_MAX = wait forever)\n"
             "\t[--wsi <%s>]\n"
             "\t<present_mode_enum>\n"
