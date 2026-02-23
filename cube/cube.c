@@ -1254,6 +1254,11 @@ static bool demo_draw(struct demo *demo, PerSwapchain *sc) {
             } else if (err == VK_ERROR_OUT_OF_DATE_KHR) {
                 demo_resize(demo, sc);
             } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
+                if (!IsWindow(sc->window)) {
+                    // Window was closed; surface is unrecoverable
+                    sc->swapchain_ready = false;
+                    return false;
+                }
                 vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
                 demo_create_surface(demo, sc);
                 demo_resize(demo, sc);
@@ -1453,6 +1458,10 @@ static bool demo_draw(struct demo *demo, PerSwapchain *sc) {
                 demo_resize(demo, sc);
             }
         } else if (err == VK_ERROR_SURFACE_LOST_KHR) {
+            if (!IsWindow(sc->window)) {
+                sc->swapchain_ready = false;
+                return true;  // frame technically completed (present was called)
+            }
             vkDestroySurfaceKHR(demo->inst, sc->surface, NULL);
             demo_create_surface(demo, sc);
             demo_resize(demo, sc);
@@ -1489,6 +1498,10 @@ static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc) {
     // Check the surface capabilities and formats
     VkSurfaceCapabilitiesKHR surfCapabilities;
     err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(demo->gpu, sc->surface, &surfCapabilities);
+    if (err == VK_ERROR_SURFACE_LOST_KHR) {
+        sc->swapchain_ready = false;
+        return;
+    }
     assert(!err);
 
     uint32_t presentModeCount;
