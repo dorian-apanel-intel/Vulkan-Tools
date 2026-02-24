@@ -2,6 +2,33 @@
 
 This project provides Vulkan tools and utilities that can assist development by enabling developers to verify their applications correct use of the Vulkan API.
 
+---
+
+## Fork Changes (dapanel/multiple_swapchains)
+
+This fork extends **vkcube** with features for stress-testing multi-swapchain and windowing scenarios. All additions are command-line options; existing behavior is unchanged by default.
+
+### New vkcube options
+
+| Option | Description |
+|---|---|
+| `--swapchain_count <N>` | Create N swapchains, each in its own window, rendered round-robin. Max is 32. |
+| `--swapchain_ops <list>` | Ops each swapchain executes per message-loop iteration. Default: nth prime per swapchain index (1, 2, 3, 5, 7, 11, …). |
+| `--acquire_timeout <ns>` | Timeout in nanoseconds for `vkAcquireNextImageKHR` (default: `UINT64_MAX`). On timeout the state machine yields to other swapchains without blocking. |
+| `--borderless` | Create windows with `WS_POPUP` style (no title bar/border), useful for exclusive fullscreen testing. |
+| `--borderless` + `--width 0` / `--height 0` | Auto-layout: enumerate monitors sorted left-to-right and tile swapchain windows as equal-width columns across them (`HWND_TOPMOST`). |
+| `--stupid_transition` | Insert redundant `PRESENT_SRC → COLOR_ATTACHMENT → PRESENT_SRC` layout transitions on the presented image to reproduce driver bugs. |
+
+### Rendering architecture
+
+`demo_draw` is now a 4-state machine (wait\_fence / acquire / submit / present). Each call advances one Vulkan op and returns `true` only when a full frame completes. `--swapchain_ops` controls interleaving granularity below the frame boundary across multiple swapchains.
+
+### Debug quality
+
+Per-swapchain Vulkan objects are named with a `Swapchain_%u_` prefix for unambiguous identification in validation layer / RenderDoc output. `VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT` has been removed from draw and image-ownership command buffers.
+
+---
+
 ## Intro
 
 The following components are available in this repository:
