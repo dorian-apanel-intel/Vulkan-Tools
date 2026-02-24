@@ -75,7 +75,7 @@
 #define FRAME_LAG 2
 // Need to know how big of a buffer of swapchain images, image views, and semaphores are needed
 #define MAX_SWAPCHAIN_IMAGE_COUNT 8
-#define MAX_SWAPCHAIN_COUNT 8
+#define MAX_SWAPCHAIN_COUNT 32
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
@@ -957,7 +957,7 @@ static void demo_draw_build_cmd(struct demo *demo, PerSwapchain *sc, SubmissionR
     const VkCommandBufferBeginInfo cmd_buf_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .pNext = NULL,
-        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+        .flags = 0,
         .pInheritanceInfo = NULL,
     };
     const VkClearValue clear_values[2] = {
@@ -979,6 +979,9 @@ static void demo_draw_build_cmd(struct demo *demo, PerSwapchain *sc, SubmissionR
     VkResult U_ASSERT_ONLY err;
 
     err = vkResetCommandBuffer(submission_resource->cmd, 0 /* VK_COMMAND_BUFFER_RESET_FLAGS */);
+    demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)submission_resource->cmd,
+                     "Swapchain_%u_DrawCB_Img%u", sc->index,
+                     (uint32_t)(swapchain_resource - sc->swapchain_resources));
     err = vkBeginCommandBuffer(submission_resource->cmd, &cmd_buf_info);
 
     // Reset stupid transition command buffer alongside the drawing command buffer
@@ -986,8 +989,6 @@ static void demo_draw_build_cmd(struct demo *demo, PerSwapchain *sc, SubmissionR
         err = vkResetCommandBuffer(submission_resource->stupid_transition_cmd, 0 /* VK_COMMAND_BUFFER_RESET_FLAGS */);
         assert(!err);
     }
-
-    demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)submission_resource->cmd, "CubeDrawCommandBuf");
 
     const float begin_color[4] = {0.4f, 0.3f, 0.2f, 0.1f};
     demo_push_cb_label(demo, submission_resource->cmd, begin_color, "DrawBegin");
@@ -1071,7 +1072,7 @@ void demo_build_image_ownership_cmd(struct demo *demo, PerSwapchain *sc, Submiss
     const VkCommandBufferBeginInfo cmd_buf_info = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .pNext = NULL,
-        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+        .flags = 0,
         .pInheritanceInfo = NULL,
     };
     err = vkBeginCommandBuffer(submission_resource->graphics_to_present_cmd, &cmd_buf_info);
@@ -1651,6 +1652,7 @@ static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc) {
     uint32_t i;
     err = vkCreateSwapchainKHR(demo->device, &swapchain_ci, NULL, &sc->swapchain);
     assert(!err);
+    demo_name_object(demo, VK_OBJECT_TYPE_SWAPCHAIN_KHR, (uint64_t)sc->swapchain, "Swapchain_%u", sc->index);
 
     // If we just re-created an existing swapchain, we should destroy the old
     // swapchain at this point.
@@ -1669,7 +1671,7 @@ static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc) {
     assert(!err);
 
     for (i = 0; i < sc->swapchainImageCount; i++) {
-        demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)swapchainImages[i], "SwapchainImage(%u)", i);
+        demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)swapchainImages[i], "Swapchain_%u_Img%u", sc->index, i);
     }
     for (i = 0; i < sc->swapchainImageCount; i++) {
         VkImageViewCreateInfo color_image_view = {
@@ -1695,7 +1697,7 @@ static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc) {
 
         err = vkCreateImageView(demo->device, &color_image_view, NULL, &sc->swapchain_resources[i].view);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)sc->swapchain_resources[i].view, "SwapchainView(%u)", i);
+        demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)sc->swapchain_resources[i].view, "Swapchain_%u_ImgView%u", sc->index, i);
     }
 
     // Create semaphores to synchronize acquiring presentable buffers before
@@ -1709,14 +1711,14 @@ static void demo_prepare_swapchain(struct demo *demo, PerSwapchain *sc) {
         err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL, &sc->swapchain_resources[i].draw_complete_semaphore);
         assert(!err);
         demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)sc->swapchain_resources[i].draw_complete_semaphore,
-                         "DrawCompleteSem(%u)", i);
+                         "Swapchain_%u_DrawSem%u", sc->index, i);
 
         if (demo->separate_present_queue) {
             err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL,
                                     &sc->swapchain_resources[i].image_ownership_semaphore);
             assert(!err);
             demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)sc->swapchain_resources[i].image_ownership_semaphore,
-                             "ImageOwnerSem(%u)", i);
+                             "Swapchain_%u_OwnerSem%u", sc->index, i);
         }
     }
 
@@ -1787,7 +1789,7 @@ static void demo_prepare_depth(struct demo *demo, PerSwapchain *sc) {
     /* create image */
     err = vkCreateImage(demo->device, &image, NULL, &sc->depth.image);
     assert(!err);
-    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)sc->depth.image, "DepthImage");
+    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE, (uint64_t)sc->depth.image, "Swapchain_%u_Depth", sc->index);
 
     vkGetImageMemoryRequirements(demo->device, sc->depth.image, &mem_reqs);
     assert(!err);
@@ -1804,7 +1806,7 @@ static void demo_prepare_depth(struct demo *demo, PerSwapchain *sc) {
     /* allocate memory */
     err = vkAllocateMemory(demo->device, &sc->depth.mem_alloc, NULL, &sc->depth.mem);
     assert(!err);
-    demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)sc->depth.mem, "DepthMem");
+    demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)sc->depth.mem, "Swapchain_%u_DepthMem", sc->index);
 
     /* bind memory */
     err = vkBindImageMemory(demo->device, sc->depth.image, sc->depth.mem, 0);
@@ -1814,7 +1816,7 @@ static void demo_prepare_depth(struct demo *demo, PerSwapchain *sc) {
     view.image = sc->depth.image;
     err = vkCreateImageView(demo->device, &view, NULL, &sc->depth.view);
     assert(!err);
-    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)sc->depth.view, "DepthView");
+    demo_name_object(demo, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)sc->depth.view, "Swapchain_%u_DepthView", sc->index);
 }
 
 /* Convert ppm image data from header file into RGBA texture image */
@@ -2140,7 +2142,7 @@ void demo_prepare_cube_data_buffers(struct demo *demo, PerSwapchain *sc) {
     for (unsigned int i = 0; i < FRAME_LAG; i++) {
         err = vkCreateBuffer(demo->device, &buf_info, NULL, &sc->submission_resources[i].uniform_buffer);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_BUFFER, (uint64_t)sc->submission_resources[i].uniform_buffer, "UniformBuf(%u)", i);
+        demo_name_object(demo, VK_OBJECT_TYPE_BUFFER, (uint64_t)sc->submission_resources[i].uniform_buffer, "Swapchain_%u_UniformBuf%u", sc->index, i);
 
         vkGetBufferMemoryRequirements(demo->device, sc->submission_resources[i].uniform_buffer, &mem_reqs);
 
@@ -2157,7 +2159,7 @@ void demo_prepare_cube_data_buffers(struct demo *demo, PerSwapchain *sc) {
         err = vkAllocateMemory(demo->device, &mem_alloc, NULL, &sc->submission_resources[i].uniform_memory);
         assert(!err);
         demo_name_object(demo, VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)sc->submission_resources[i].uniform_memory,
-                         "UniformMem(%u)", i);
+                         "Swapchain_%u_UniformMem%u", sc->index, i);
 
         err = vkMapMemory(demo->device, sc->submission_resources[i].uniform_memory, 0, VK_WHOLE_SIZE, 0,
                           &sc->submission_resources[i].uniform_memory_ptr);
@@ -2551,8 +2553,8 @@ static void demo_prepare_framebuffers(struct demo *demo, PerSwapchain *sc) {
         attachments[0] = sc->swapchain_resources[i].view;
         err = vkCreateFramebuffer(demo->device, &fb_info, NULL, &sc->swapchain_resources[i].framebuffer);
         assert(!err);
-        demo_name_object(demo, VK_OBJECT_TYPE_FRAMEBUFFER, (uint64_t)sc->swapchain_resources[i].framebuffer, "Framebuffer(%u)",
-                         i);
+        demo_name_object(demo, VK_OBJECT_TYPE_FRAMEBUFFER, (uint64_t)sc->swapchain_resources[i].framebuffer,
+                         "Swapchain_%u_FB%u", sc->index, i);
     }
 }
 
@@ -2574,7 +2576,7 @@ static void demo_prepare_submission_sync_objects(struct demo *demo, PerSwapchain
         err = vkCreateSemaphore(demo->device, &semaphoreCreateInfo, NULL, &sc->submission_resources[i].image_acquired_semaphore);
         assert(!err);
         demo_name_object(demo, VK_OBJECT_TYPE_SEMAPHORE, (uint64_t)sc->submission_resources[i].image_acquired_semaphore,
-                         "AcquireSem(%u)", i);
+                         "Swapchain_%u_AcquireSem%u", sc->index, i);
     }
 }
 
@@ -2648,7 +2650,7 @@ static void demo_prepare(struct demo *demo) {
             err = vkAllocateCommandBuffers(demo->device, &sc_cmd, &sc->submission_resources[i].cmd);
             assert(!err);
             demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)sc->submission_resources[i].cmd,
-                             "MainCommandBuffer(%u,%u)", s, i);
+                             "Swapchain_%u_MainCB%u", s, i);
         }
 
         if (demo->separate_present_queue) {
@@ -2673,7 +2675,7 @@ static void demo_prepare(struct demo *demo) {
                 assert(!err);
                 demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER,
                                  (uint64_t)sc->submission_resources[i].graphics_to_present_cmd,
-                                 "GfxToPresent(%u,%u)", s, i);
+                                 "Swapchain_%u_GfxToPresent%u", s, i);
             }
         }
 
@@ -2693,7 +2695,7 @@ static void demo_prepare(struct demo *demo) {
                 assert(!err);
                 demo_name_object(demo, VK_OBJECT_TYPE_COMMAND_BUFFER,
                                  (uint64_t)sc->submission_resources[i].stupid_transition_cmd,
-                                 "StupidTransition(%u,%u)", s, i);
+                                 "Swapchain_%u_StupidTransitionCB%u", s, i);
             }
         }
     }
@@ -5175,7 +5177,7 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
         if (strcmp(argv[i], "--swapchain_count") == 0 && i < argc - 1) {
             demo->swapchain_count = (uint32_t)atoi(argv[i + 1]);
             if (demo->swapchain_count < 1 || demo->swapchain_count > MAX_SWAPCHAIN_COUNT) {
-                ERR_EXIT("--swapchain_count must be 1..8", "User Error");
+                ERR_EXIT("--swapchain_count must be 1..32", "User Error");
             }
             i++;
             continue;
