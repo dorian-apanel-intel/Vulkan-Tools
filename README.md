@@ -4,24 +4,32 @@ This project provides Vulkan tools and utilities that can assist development by 
 
 ---
 
-## Fork Changes (dapanel/multiple_swapchains)
+## Fork Changes (dapanel/threaded_swapchains)
 
 This fork extends **vkcube** with features for stress-testing multi-swapchain and windowing scenarios. All additions are command-line options; existing behavior is unchanged by default.
+
+Branched from `dapanel/multiple_swapchains` (single-threaded round-robin variant).
 
 ### New vkcube options
 
 | Option | Description |
 |---|---|
-| `--swapchain_count <N>` | Create N swapchains, each in its own window, rendered round-robin. Max is 32. |
-| `--swapchain_ops <list>` | Ops each swapchain executes per message-loop iteration. Default: nth prime per swapchain index (1, 2, 3, 5, 7, 11, …). |
-| `--acquire_timeout <ns>` | Timeout in nanoseconds for `vkAcquireNextImageKHR` (default: `UINT64_MAX`). On timeout the state machine yields to other swapchains without blocking. |
+| `--swapchain_count <N>` | Create N swapchains, each in its own window and its own render thread. Max is 32. |
+| `--acquire_timeout <ns>` | Timeout in nanoseconds for `vkAcquireNextImageKHR` (default: `UINT64_MAX`). On timeout the render thread retries without blocking. |
 | `--borderless` | Create windows with `WS_POPUP` style (no title bar/border), useful for exclusive fullscreen testing. |
 | `--borderless` + `--width 0` / `--height 0` | Auto-layout: enumerate monitors sorted left-to-right and tile swapchain windows as equal-width columns across them (`HWND_TOPMOST`). |
 | `--stupid_transition` | Insert redundant `PRESENT_SRC → COLOR_ATTACHMENT → PRESENT_SRC` layout transitions on the presented image to reproduce driver bugs. |
 
 ### Rendering architecture
 
-`demo_draw` is now a 4-state machine (wait\_fence / acquire / submit / present). Each call advances one Vulkan op and returns `true` only when a full frame completes. `--swapchain_ops` controls interleaving granularity below the frame boundary across multiple swapchains.
+Each swapchain runs on a dedicated Win32 thread (`CreateThread`). The render thread executes a synchronous `demo_draw_frame()` loop: wait-fence → acquire → build commands → submit → present.
+
+Vulkan external-synchronisation requirements are enforced by two `CRITICAL_SECTION` guards:
+
+- **`queue_cs`** — serialises `vkQueueSubmit` and `vkQueuePresentKHR` across all render threads, which share the same `VkQueue` handles.
+- **`device_cs`** — serialises `vkCreate*` / `vkDestroy*` / `vkAllocate*` calls made from render threads during swapchain resize.
+
+Swapchain resize is triggered by a `volatile resize_needed` flag set by `WndProc` (WM\_SIZE). The render thread picks it up between frames, drains the queue with `vkQueueWaitIdle` (under `queue_cs`), tears down per-swapchain resources, and recreates the swapchain — all without involving the main message-loop thread.
 
 ### Debug quality
 

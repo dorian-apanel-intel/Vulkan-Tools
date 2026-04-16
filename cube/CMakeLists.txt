@@ -286,6 +286,7 @@ endif()
 target_compile_definitions(vkcube PRIVATE ${ENABLED_CUBE_PLATFORMS})
 target_include_directories(vkcube PRIVATE .)
 target_link_libraries(vkcube ${CMAKE_DL_LIBS} Vulkan::Headers)
+set_target_properties(vkcube PROPERTIES OUTPUT_NAME "vkcube_multithreaded_swapchains")
 
 if (ANDROID)
     install(TARGETS vkcube DESTINATION ${CMAKE_INSTALL_LIBDIR})

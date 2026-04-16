@@ -164,6 +164,7 @@ PFN_vkGetSwapchainImagesKHR vkGetSwapchainImagesKHR;
 PFN_vkMapMemory vkMapMemory;
 PFN_vkQueuePresentKHR vkQueuePresentKHR;
 PFN_vkQueueSubmit vkQueueSubmit;
+PFN_vkQueueWaitIdle vkQueueWaitIdle;
 PFN_vkResetCommandBuffer vkResetCommandBuffer;
 PFN_vkResetFences vkResetFences;
 PFN_vkSetDebugUtilsObjectNameEXT vkSetDebugUtilsObjectNameEXT;
@@ -343,6 +344,7 @@ static void load_vulkan_device_functions(VkDevice device) {
     LOAD_DEVICE_FUNCTION(device, vkMapMemory);
     LOAD_DEVICE_FUNCTION(device, vkQueuePresentKHR);
     LOAD_DEVICE_FUNCTION(device, vkQueueSubmit);
+    LOAD_DEVICE_FUNCTION(device, vkQueueWaitIdle);
     LOAD_DEVICE_FUNCTION(device, vkResetCommandBuffer);
     LOAD_DEVICE_FUNCTION(device, vkResetFences);
     LOAD_DEVICE_FUNCTION(device, vkSetDebugUtilsObjectNameEXT);
