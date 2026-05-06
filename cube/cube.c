@@ -3021,7 +3021,7 @@ static DWORD WINAPI swapchain_render_thread(LPVOID arg) {
     PerSwapchain *sc = (PerSwapchain *)arg;
     struct demo *demo = sc->demo;
 
-    while (!demo->quit) {
+    while (!demo->quit && !sc->quit) {
         if (!demo->initialized) {
             Sleep(1);
             continue;
@@ -3065,8 +3065,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     switch (uMsg) {
         case WM_CLOSE:
+            sc->quit = true;
             PostQuitMessage(validation_error);
-            break;
+            return 0;  /* skip DefWindowProc to prevent DestroyWindow while render thread is active */
         case WM_PAINT:
             // Rendering is driven by per-swapchain threads; just validate the rect so
             // Windows stops re-posting WM_PAINT.
