@@ -279,6 +279,7 @@ elseif(WIN32)
         cube.vert.inc
         cube.frag.inc
     )
+    target_link_libraries(vkcube d3d12 dxgi)
 else()
     message(FATAL_ERROR "Unsupported Platform!")
 endif()
@@ -286,7 +287,7 @@ endif()
 target_compile_definitions(vkcube PRIVATE ${ENABLED_CUBE_PLATFORMS})
 target_include_directories(vkcube PRIVATE .)
 target_link_libraries(vkcube ${CMAKE_DL_LIBS} Vulkan::Headers)
-set_target_properties(vkcube PROPERTIES OUTPUT_NAME "vkcube_multithreaded_swapchains")
+set_target_properties(vkcube PROPERTIES OUTPUT_NAME "vkcube_multithreaded_swapchains_d3d12")
 
 if (ANDROID)
     install(TARGETS vkcube DESTINATION ${CMAKE_INSTALL_LIBDIR})

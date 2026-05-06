@@ -53,6 +53,13 @@
 #pragma comment(linker, "/subsystem:windows")
 #endif  // MSVC
 #define APP_NAME_STR_LEN 80
+/* D3D12 / DXGI for additional swapchains.  COBJMACROS must come before any
+ * Windows SDK header to activate C-style COM interface macros. */
+#define CINTERFACE
+#define COBJMACROS
+#include <initguid.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
 #endif  // _WIN32
 
 #include "cube_functions.h"
@@ -76,6 +83,8 @@
 // Need to know how big of a buffer of swapchain images, image views, and semaphores are needed
 #define MAX_SWAPCHAIN_IMAGE_COUNT 8
 #define MAX_SWAPCHAIN_COUNT 32
+#define MAX_D3D12_SWAPCHAIN_COUNT 32
+#define D3D12_FRAME_COUNT 2
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
@@ -472,6 +481,39 @@ struct PerSwapchain {
     struct demo *demo;      /* back-pointer to shared state */
 };
 
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+typedef struct {
+    HWND                       window;
+    char                       name[APP_NAME_STR_LEN];
+    int                        width, height;
+
+    ID3D12CommandQueue        *cmd_queue;   /* per-swapchain queue — no lock needed */
+    IDXGISwapChain3           *swapchain;
+    ID3D12Resource            *render_targets[D3D12_FRAME_COUNT];
+    ID3D12CommandAllocator    *cmd_allocators[D3D12_FRAME_COUNT];
+    ID3D12GraphicsCommandList *cmd_list;
+    ID3D12DescriptorHeap      *rtv_heap;
+    UINT                       rtv_descriptor_size;
+    UINT                       frame_index;
+
+    ID3D12Fence               *fence;
+    UINT64                     fence_values[D3D12_FRAME_COUNT]; /* last signaled value per frame slot */
+    UINT64                     next_fence_value;                /* monotonically increasing */
+    HANDLE                     fence_event;
+
+    HANDLE                     thread_handle;
+    volatile bool              resize_needed;
+    bool                       is_minimized;
+    bool                       quit;
+    int32_t                    curFrame;
+    int32_t                    frameCount;
+
+    float                      hue;   /* 0..360, animated per frame */
+    uint32_t                   index;
+    struct demo               *demo;
+} PerD3D12Swapchain;
+#endif
+
 struct demo {
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
 #define APP_NAME_STR_LEN 80
@@ -612,6 +654,13 @@ struct demo {
      * swapchain resize.  The Vulkan spec requires external synchronization for concurrent
      * operations that share a parent object (e.g. the VkDevice or VkDescriptorPool). */
     CRITICAL_SECTION device_cs;
+
+    /* ---- D3D12 additional swapchains ---- */
+    ID3D12Device        *d3d12_device;
+    IDXGIFactory4       *dxgi_factory;
+    PerD3D12Swapchain    d3d12_swapchains[MAX_D3D12_SWAPCHAIN_COUNT];
+    uint32_t             d3d12_count;   /* from --d3d12_count; default 0 */
+    bool                 d3d12_first;   /* from --d3d12_first: create D3D12 device before Vulkan device */
 #endif
 
 };
@@ -2727,10 +2776,7 @@ static void demo_prepare(struct demo *demo) {
         demo_destroy_texture(demo, &demo->staging_texture);
     }
     demo->initialized = true;
-    for (uint32_t s = 0; s < demo->swapchain_count; s++) {
-        demo->swapchains[s].current_submission_index = 0;
-        demo_prepare_swapchain(demo, &demo->swapchains[s]);
-    }
+    /* Swapchains are prepared by the caller so they can be interleaved with D3D12 swapchain creation. */
 }
 
 static void demo_cleanup(struct demo *demo) {
@@ -3015,6 +3061,313 @@ static void demo_resize(struct demo *demo, PerSwapchain *sc) {
 // On MS-Windows, make this a global, so it's available to WndProc()
 struct demo demo;
 
+/* =========================================================================
+ * D3D12 additional swapchain support (Windows only)
+ * Each D3D12 swapchain is fully independent: own command queue, own DXGI
+ * swapchain, own render thread.  No resource sharing with Vulkan.
+ * ========================================================================= */
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+
+/* Must be called before any D3D12/DXGI device or swapchain creation.
+ * Enabling the debug layer after a device exists causes D3D12 to remove it. */
+static void d3d12_enable_debug_layer_early(void) {
+#if defined(_DEBUG)
+    ID3D12Debug *dbg = NULL;
+    HRESULT dbg_hr = D3D12GetDebugInterface(&IID_ID3D12Debug, (void **)&dbg);
+    if (SUCCEEDED(dbg_hr)) {
+        ID3D12Debug_EnableDebugLayer(dbg);
+        ID3D12Debug_Release(dbg);
+        printf("D3D12: debug layer enabled\n");
+    } else {
+        /* SDK Layers (Graphics Tools) not installed — enable via:
+         * Settings > System > Optional features > Graphics Tools
+         * or: Add-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0 */
+        printf("D3D12: debug layer unavailable (Graphics Tools not installed), hr=0x%08lx\n", dbg_hr);
+    }
+    fflush(stdout);
+#endif
+}
+
+static void d3d12_create_device(struct demo *demo) {
+    HRESULT hr;
+
+#if defined(_DEBUG)
+    /* DXGI_CREATE_FACTORY_DEBUG makes DXGI report leaks on process exit.
+     * Falls back to non-debug if Graphics Tools are not installed. */
+    hr = CreateDXGIFactory2(DXGI_CREATE_FACTORY_DEBUG, &IID_IDXGIFactory4, (void **)&demo->dxgi_factory);
+    if (FAILED(hr)) {
+        printf("D3D12: DXGI debug factory unavailable, falling back (hr=0x%08lx)\n", hr);
+        fflush(stdout);
+        hr = CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&demo->dxgi_factory);
+    }
+#else
+    hr = CreateDXGIFactory2(0, &IID_IDXGIFactory4, (void **)&demo->dxgi_factory);
+#endif
+    if (FAILED(hr)) {
+        ERR_EXIT("CreateDXGIFactory2 failed", "D3D12 Error");
+    }
+
+    IDXGIAdapter1 *adapter = NULL;
+    for (UINT i = 0; IDXGIFactory4_EnumAdapters1(demo->dxgi_factory, i, &adapter) != DXGI_ERROR_NOT_FOUND; i++) {
+        hr = D3D12CreateDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&demo->d3d12_device);
+        IDXGIAdapter1_Release(adapter);
+        if (SUCCEEDED(hr)) return;
+    }
+    /* Fall back to WARP software adapter */
+    IDXGIAdapter *warp = NULL;
+    IDXGIFactory4_EnumWarpAdapter(demo->dxgi_factory, &IID_IDXGIAdapter, (void **)&warp);
+    hr = D3D12CreateDevice((IUnknown *)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&demo->d3d12_device);
+    if (warp) IDXGIAdapter_Release(warp);
+    if (FAILED(hr)) {
+        ERR_EXIT("D3D12CreateDevice failed on all adapters", "D3D12 Error");
+    }
+}
+
+static void d3d12_wait_for_gpu(PerD3D12Swapchain *sc) {
+    struct demo *demo = sc->demo;
+    HRESULT hr;
+    sc->fence_values[sc->frame_index] = sc->next_fence_value++;
+    hr = ID3D12CommandQueue_Signal(sc->cmd_queue, sc->fence, sc->fence_values[sc->frame_index]);
+    if (FAILED(hr)) ERR_EXIT("ID3D12CommandQueue_Signal failed", "D3D12 Error");
+    hr = ID3D12Fence_SetEventOnCompletion(sc->fence, sc->fence_values[sc->frame_index], sc->fence_event);
+    if (FAILED(hr)) ERR_EXIT("ID3D12Fence_SetEventOnCompletion failed", "D3D12 Error");
+    WaitForSingleObjectEx(sc->fence_event, INFINITE, FALSE);
+}
+
+static void d3d12_create_swapchain(struct demo *demo, PerD3D12Swapchain *sc) {
+    HRESULT hr;
+
+    D3D12_COMMAND_QUEUE_DESC qd = {0};
+    qd.Type  = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    hr = ID3D12Device_CreateCommandQueue(demo->d3d12_device, &qd, &IID_ID3D12CommandQueue, (void **)&sc->cmd_queue);
+    if (FAILED(hr)) ERR_EXIT("ID3D12Device_CreateCommandQueue failed", "D3D12 Error");
+
+    DXGI_SWAP_CHAIN_DESC1 scd = {0};
+    scd.BufferCount  = D3D12_FRAME_COUNT;
+    scd.Width        = (UINT)sc->width;
+    scd.Height       = (UINT)sc->height;
+    scd.Format       = DXGI_FORMAT_R8G8B8A8_UNORM;
+    scd.BufferUsage  = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.SwapEffect   = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.SampleDesc.Count = 1;
+
+    IDXGISwapChain1 *tmp_sc = NULL;
+    hr = IDXGIFactory4_CreateSwapChainForHwnd(demo->dxgi_factory, (IUnknown *)sc->cmd_queue,
+                                              sc->window, &scd, NULL, NULL, &tmp_sc);
+    if (FAILED(hr)) ERR_EXIT("CreateSwapChainForHwnd failed", "D3D12 Error");
+    hr = IDXGIFactory4_MakeWindowAssociation(demo->dxgi_factory, sc->window, DXGI_MWA_NO_ALT_ENTER);
+    if (FAILED(hr)) ERR_EXIT("MakeWindowAssociation failed", "D3D12 Error");
+
+    hr = IDXGISwapChain1_QueryInterface(tmp_sc, &IID_IDXGISwapChain3, (void **)&sc->swapchain);
+    IDXGISwapChain1_Release(tmp_sc);
+    if (FAILED(hr)) ERR_EXIT("QueryInterface IDXGISwapChain3 failed", "D3D12 Error");
+
+    sc->frame_index = IDXGISwapChain3_GetCurrentBackBufferIndex(sc->swapchain);
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtvd = {0};
+    rtvd.NumDescriptors = D3D12_FRAME_COUNT;
+    rtvd.Type  = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtvd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    hr = ID3D12Device_CreateDescriptorHeap(demo->d3d12_device, &rtvd, &IID_ID3D12DescriptorHeap, (void **)&sc->rtv_heap);
+    if (FAILED(hr)) ERR_EXIT("CreateDescriptorHeap failed", "D3D12 Error");
+    sc->rtv_descriptor_size = ID3D12Device_GetDescriptorHandleIncrementSize(demo->d3d12_device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle;
+    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(sc->rtv_heap, &rtv_handle);
+    for (UINT i = 0; i < D3D12_FRAME_COUNT; i++) {
+        hr = IDXGISwapChain3_GetBuffer(sc->swapchain, i, &IID_ID3D12Resource, (void **)&sc->render_targets[i]);
+        if (FAILED(hr)) ERR_EXIT("GetBuffer failed", "D3D12 Error");
+        ID3D12Device_CreateRenderTargetView(demo->d3d12_device, sc->render_targets[i], NULL, rtv_handle);
+        rtv_handle.ptr += sc->rtv_descriptor_size;
+
+        hr = ID3D12Device_CreateCommandAllocator(demo->d3d12_device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                 &IID_ID3D12CommandAllocator, (void **)&sc->cmd_allocators[i]);
+        if (FAILED(hr)) ERR_EXIT("CreateCommandAllocator failed", "D3D12 Error");
+    }
+
+    hr = ID3D12Device_CreateCommandList(demo->d3d12_device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                        sc->cmd_allocators[sc->frame_index], NULL,
+                                        &IID_ID3D12GraphicsCommandList, (void **)&sc->cmd_list);
+    if (FAILED(hr)) ERR_EXIT("CreateCommandList failed", "D3D12 Error");
+    hr = ID3D12GraphicsCommandList_Close(sc->cmd_list);
+    if (FAILED(hr)) ERR_EXIT("Initial CommandList_Close failed", "D3D12 Error");
+
+    hr = ID3D12Device_CreateFence(demo->d3d12_device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&sc->fence);
+    if (FAILED(hr)) ERR_EXIT("CreateFence failed", "D3D12 Error");
+    /* fence_values[i]=0, fence created with value 0; next_fence_value starts at 1 */
+    sc->next_fence_value = 1;
+    sc->fence_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!sc->fence_event) ERR_EXIT("CreateEvent failed for D3D12 fence", "D3D12 Error");
+}
+
+static void d3d12_destroy_swapchain(PerD3D12Swapchain *sc) {
+    if (!sc->swapchain) return;
+    d3d12_wait_for_gpu(sc);
+    CloseHandle(sc->fence_event);
+    sc->fence_event = NULL;
+    ID3D12Fence_Release(sc->fence);
+    sc->fence = NULL;
+    ID3D12GraphicsCommandList_Release(sc->cmd_list);
+    sc->cmd_list = NULL;
+    for (int i = 0; i < D3D12_FRAME_COUNT; i++) {
+        ID3D12CommandAllocator_Release(sc->cmd_allocators[i]);
+        sc->cmd_allocators[i] = NULL;
+        ID3D12Resource_Release(sc->render_targets[i]);
+        sc->render_targets[i] = NULL;
+    }
+    ID3D12DescriptorHeap_Release(sc->rtv_heap);
+    sc->rtv_heap = NULL;
+    IDXGISwapChain3_Release(sc->swapchain);
+    sc->swapchain = NULL;
+    ID3D12CommandQueue_Release(sc->cmd_queue);
+    sc->cmd_queue = NULL;
+}
+
+static void d3d12_resize_swapchain(struct demo *demo, PerD3D12Swapchain *sc) {
+    /* Drain GPU before touching backbuffers */
+    d3d12_wait_for_gpu(sc);
+
+    for (int i = 0; i < D3D12_FRAME_COUNT; i++) {
+        ID3D12Resource_Release(sc->render_targets[i]);
+        sc->render_targets[i] = NULL;
+        sc->fence_values[i] = sc->fence_values[sc->frame_index];
+    }
+
+    HRESULT hr = IDXGISwapChain3_ResizeBuffers(sc->swapchain, D3D12_FRAME_COUNT,
+                                               (UINT)sc->width, (UINT)sc->height,
+                                               DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) ERR_EXIT("ResizeBuffers failed", "D3D12 Error");
+
+    sc->frame_index = IDXGISwapChain3_GetCurrentBackBufferIndex(sc->swapchain);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle;
+    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(sc->rtv_heap, &rtv_handle);
+    for (UINT i = 0; i < D3D12_FRAME_COUNT; i++) {
+        hr = IDXGISwapChain3_GetBuffer(sc->swapchain, i, &IID_ID3D12Resource, (void **)&sc->render_targets[i]);
+        if (FAILED(hr)) ERR_EXIT("GetBuffer failed after resize", "D3D12 Error");
+        ID3D12Device_CreateRenderTargetView(demo->d3d12_device, sc->render_targets[i], NULL, rtv_handle);
+        rtv_handle.ptr += sc->rtv_descriptor_size;
+    }
+}
+
+/* Simple HSV->RGB: h in [0,360), s=1, v=1 */
+static void hsv_to_rgb(float h, float *r, float *g, float *b) {
+    float s = 1.0f, v = 1.0f;
+    int   i = (int)(h / 60.0f) % 6;
+    float f = h / 60.0f - (float)(int)(h / 60.0f);
+    float p = v * (1.0f - s);
+    float q = v * (1.0f - f * s);
+    float t = v * (1.0f - (1.0f - f) * s);
+    switch (i) {
+        case 0: *r = v; *g = t; *b = p; break;
+        case 1: *r = q; *g = v; *b = p; break;
+        case 2: *r = p; *g = v; *b = t; break;
+        case 3: *r = p; *g = q; *b = v; break;
+        case 4: *r = t; *g = p; *b = v; break;
+        default:*r = v; *g = p; *b = q; break;
+    }
+}
+
+static void d3d12_draw_frame(PerD3D12Swapchain *sc) {
+    struct demo *demo = sc->demo;
+    HRESULT hr;
+    UINT fi = sc->frame_index;
+
+    /* Wait until the GPU has finished with this frame's allocator */
+    if (ID3D12Fence_GetCompletedValue(sc->fence) < sc->fence_values[fi]) {
+        hr = ID3D12Fence_SetEventOnCompletion(sc->fence, sc->fence_values[fi], sc->fence_event);
+        if (FAILED(hr)) ERR_EXIT("ID3D12Fence_SetEventOnCompletion failed", "D3D12 Error");
+        WaitForSingleObjectEx(sc->fence_event, INFINITE, FALSE);
+    }
+
+    hr = ID3D12CommandAllocator_Reset(sc->cmd_allocators[fi]);
+    if (FAILED(hr)) ERR_EXIT("ID3D12CommandAllocator_Reset failed", "D3D12 Error");
+    hr = ID3D12GraphicsCommandList_Reset(sc->cmd_list, sc->cmd_allocators[fi], NULL);
+    if (FAILED(hr)) ERR_EXIT("ID3D12GraphicsCommandList_Reset failed", "D3D12 Error");
+
+    /* Compute animated clear colour */
+    sc->hue += 0.5f;
+    if (sc->hue >= 360.0f) sc->hue -= 360.0f;
+    float color[4];
+    hsv_to_rgb(sc->hue, &color[0], &color[1], &color[2]);
+    color[3] = 1.0f;
+
+    /* PRESENT -> RENDER_TARGET */
+    D3D12_RESOURCE_BARRIER barrier = {0};
+    barrier.Type  = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    barrier.Transition.pResource   = sc->render_targets[fi];
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    ID3D12GraphicsCommandList_ResourceBarrier(sc->cmd_list, 1, &barrier);
+
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(sc->rtv_heap, &rtv);
+    rtv.ptr += (SIZE_T)fi * sc->rtv_descriptor_size;
+    ID3D12GraphicsCommandList_ClearRenderTargetView(sc->cmd_list, rtv, color, 0, NULL);
+
+    /* RENDER_TARGET -> PRESENT */
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_PRESENT;
+    ID3D12GraphicsCommandList_ResourceBarrier(sc->cmd_list, 1, &barrier);
+
+    hr = ID3D12GraphicsCommandList_Close(sc->cmd_list);
+    if (FAILED(hr)) ERR_EXIT("ID3D12GraphicsCommandList_Close failed", "D3D12 Error");
+
+    ID3D12CommandList *lists[] = { (ID3D12CommandList *)sc->cmd_list };
+    ID3D12CommandQueue_ExecuteCommandLists(sc->cmd_queue, 1, lists);
+
+    hr = IDXGISwapChain3_Present(sc->swapchain, 1, 0);
+    if (FAILED(hr)) ERR_EXIT("IDXGISwapChain3_Present failed", "D3D12 Error");
+
+    /* Record which monotonically-increasing value was signaled for this frame slot */
+    sc->fence_values[fi] = sc->next_fence_value++;
+    hr = ID3D12CommandQueue_Signal(sc->cmd_queue, sc->fence, sc->fence_values[fi]);
+    if (FAILED(hr)) ERR_EXIT("ID3D12CommandQueue_Signal failed", "D3D12 Error");
+    sc->frame_index = IDXGISwapChain3_GetCurrentBackBufferIndex(sc->swapchain);
+}
+
+static void d3d12_cleanup(struct demo *demo) {
+    for (uint32_t i = 0; i < demo->d3d12_count; i++) {
+        d3d12_destroy_swapchain(&demo->d3d12_swapchains[i]);
+    }
+    if (demo->d3d12_device) {
+        ID3D12Device_Release(demo->d3d12_device);
+        demo->d3d12_device = NULL;
+    }
+    if (demo->dxgi_factory) {
+        IDXGIFactory4_Release(demo->dxgi_factory);
+        demo->dxgi_factory = NULL;
+    }
+}
+
+static DWORD WINAPI d3d12_swapchain_render_thread(LPVOID arg) {
+    PerD3D12Swapchain *sc = (PerD3D12Swapchain *)arg;
+    struct demo *demo = sc->demo;
+
+    while (!demo->quit && !sc->quit) {
+        if (sc->is_minimized) { Sleep(1); continue; }
+        if (sc->resize_needed) {
+            sc->resize_needed = false;
+            d3d12_resize_swapchain(demo, sc);
+            continue;
+        }
+        d3d12_draw_frame(sc);
+        sc->curFrame++;
+        if (sc->frameCount != INT32_MAX && sc->curFrame >= sc->frameCount) {
+            PostQuitMessage(0);
+            break;
+        }
+    }
+    return 0;
+}
+
+/* End D3D12 support */
+
+#endif  /* VK_USE_PLATFORM_WIN32_KHR (D3D12 block) */
+
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
 // Render thread for one swapchain.  Loops until demo->quit is set.
 static DWORD WINAPI swapchain_render_thread(LPVOID arg) {
@@ -3105,6 +3458,41 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                     demo.pause = !demo.pause;
                     break;
             }
+            return 0;
+        default:
+            break;
+    }
+    return (DefWindowProc(hWnd, uMsg, wParam, lParam));
+}
+
+LRESULT CALLBACK WndProcD3D12(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    PerD3D12Swapchain *sc = (PerD3D12Swapchain *)GetWindowLongPtr(hWnd, GWLP_USERDATA);
+    switch (uMsg) {
+        case WM_CLOSE:
+            if (sc) sc->quit = true;
+            PostQuitMessage(0);
+            return 0;  /* skip DefWindowProc to prevent DestroyWindow while render thread is active */
+        case WM_PAINT:
+            ValidateRect(hWnd, NULL);
+            break;
+        case WM_GETMINMAXINFO:
+            ((MINMAXINFO *)lParam)->ptMinTrackSize = demo.minsize;
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_SIZE:
+            if (!sc) break;
+            if (wParam == SIZE_MINIMIZED) {
+                sc->is_minimized = true;
+            } else {
+                sc->is_minimized = false;
+                sc->width  = (int)(lParam & 0xffff);
+                sc->height = (int)((lParam & 0xffff0000) >> 16);
+                sc->resize_needed = true;
+            }
+            break;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) PostQuitMessage(0);
             return 0;
         default:
             break;
@@ -3241,6 +3629,46 @@ static void demo_create_window(struct demo *demo, PerSwapchain *sc) {
     // Window client area size must be at least 1 pixel high, to prevent crash.
     demo->minsize.x = GetSystemMetrics(SM_CXMINTRACK);
     demo->minsize.y = GetSystemMetrics(SM_CYMINTRACK) + 1;
+}
+
+static void d3d12_create_window(struct demo *demo, PerD3D12Swapchain *sc) {
+    static bool class_registered = false;
+    if (!class_registered) {
+        WNDCLASSEX wc = {0};
+        wc.cbSize        = sizeof(WNDCLASSEX);
+        wc.style         = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc   = WndProcD3D12;
+        wc.hInstance     = demo->connection;
+        wc.hIcon         = LoadIcon(NULL, IDI_APPLICATION);
+        wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = "VkcubeD3D12";
+        wc.hIconSm       = LoadIcon(NULL, IDI_WINLOGO);
+        if (!RegisterClassEx(&wc)) {
+            printf("RegisterClassEx failed for D3D12 window class\n");
+            fflush(stdout);
+            exit(1);
+        }
+        class_registered = true;
+    }
+
+    RECT wr = {0, 0, sc->width, sc->height};
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_SYSMENU;
+    AdjustWindowRect(&wr, style & ~WS_VISIBLE, FALSE);
+    int win_width  = wr.right  - wr.left;
+    int win_height = wr.bottom - wr.top;
+    /* Position D3D12 windows to the right of all Vulkan windows */
+    int x_pos = (int)(demo->swapchain_count + sc->index) * win_width;
+
+    sc->window = CreateWindowEx(0, "VkcubeD3D12", sc->name, style,
+                                x_pos, 0, win_width, win_height,
+                                NULL, NULL, demo->connection, NULL);
+    if (!sc->window) {
+        printf("Cannot create D3D12 window\n");
+        fflush(stdout);
+        exit(1);
+    }
+    SetWindowLongPtr(sc->window, GWLP_USERDATA, (LONG_PTR)sc);
 }
 #endif
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
@@ -5227,6 +5655,20 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             i++;
             continue;
         }
+#if defined(VK_USE_PLATFORM_WIN32_KHR)
+        if (strcmp(argv[i], "--d3d12_count") == 0 && i < argc - 1) {
+            demo->d3d12_count = (uint32_t)atoi(argv[i + 1]);
+            if (demo->d3d12_count > MAX_D3D12_SWAPCHAIN_COUNT) {
+                ERR_EXIT("--d3d12_count must be 0..32", "User Error");
+            }
+            i++;
+            continue;
+        }
+        if (strcmp(argv[i], "--d3d12_first") == 0) {
+            demo->d3d12_first = true;
+            continue;
+        }
+#endif
         if ((strcmp(argv[i], "--wsi") == 0) && (i < argc - 1)) {
             size_t argc_len = strlen(argv[i + 1]);
             for (size_t argc_i = 0; argc_i < argc_len; argc_i++) {
@@ -5318,6 +5760,8 @@ static void demo_init(struct demo *demo, int argc, char **argv) {
             "\t[--stupid_transition]\n"
             "\t[--test_shutdown_hang]\n"
             "\t[--swapchain_count <N>]  (each swapchain runs on its own thread)\n"
+            "\t[--d3d12_count <N>]  (additional D3D12 windows with animated colour, Windows only)\n"
+            "\t[--d3d12_first]      (create D3D12 device before Vulkan device; swapchains interleaved)\n"
             "\t[--acquire_timeout <nanoseconds>]  (default: UINT64_MAX = wait forever)\n"
             "\t[--wsi <%s>]\n"
             "\t<present_mode_enum>\n"
@@ -5442,11 +5886,38 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
         demo_compute_auto_layout(&demo);
     }
 
+    /* Init per-D3D12-swapchain fields (must precede window creation) */
+    for (uint32_t i = 0; i < demo.d3d12_count; i++) {
+        PerD3D12Swapchain *dsc = &demo.d3d12_swapchains[i];
+        dsc->index      = i;
+        dsc->demo       = &demo;
+        dsc->width      = demo.width  ? demo.width  : 500;
+        dsc->height     = demo.height ? demo.height : 500;
+        dsc->frameCount = demo.frameCount;
+        dsc->hue        = (float)(i * 60);
+        snprintf(dsc->name, APP_NAME_STR_LEN, "D3D12 Window %u", i);
+    }
+
     // Create all windows
     for (uint32_t i = 0; i < demo.swapchain_count; i++) {
         snprintf(demo.swapchains[i].name, APP_NAME_STR_LEN, "Vulkan Cube %u", i);
         demo_create_window(&demo, &demo.swapchains[i]);
     }
+
+    /* Create D3D12 windows (HWND only) — device and swapchains come later */
+    if (demo.d3d12_count > 0) {
+        for (uint32_t i = 0; i < demo.d3d12_count; i++)
+            d3d12_create_window(&demo, &demo.d3d12_swapchains[i]);
+    }
+
+    /* Enable D3D12 debug layer before any device or swapchain creation.
+     * Enabling it after a device exists causes D3D12 to remove that device. */
+    if (demo.d3d12_count > 0)
+        d3d12_enable_debug_layer_early();
+
+    /* If --d3d12_first: create D3D12 device before the Vulkan device */
+    if (demo.d3d12_count > 0 && demo.d3d12_first)
+        d3d12_create_device(&demo);
 
     // Create first surface for device/format selection
     demo_create_surface(&demo, &demo.swapchains[0]);
@@ -5462,6 +5933,43 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
 
     demo_prepare(&demo);
 
+    /* Swapchain creation ordering (stress-tests driver resource management):
+     *
+     * Default: VK[0] → D3D12 device → VK[1], D3D12[0] → VK[2], D3D12[1] → …
+     * --d3d12_first: D3D12 device (before VK device, see above) →
+     *                D3D12[0], VK[0] → D3D12[1], VK[1] → …
+     */
+    if (demo.d3d12_first) {
+        /* D3D12 device already exists — interleave from index 0: D3D12[i] then VK[i] */
+        uint32_t max_sc = demo.swapchain_count > demo.d3d12_count ? demo.swapchain_count : demo.d3d12_count;
+        for (uint32_t i = 0; i < max_sc; i++) {
+            if (i < demo.d3d12_count)
+                d3d12_create_swapchain(&demo, &demo.d3d12_swapchains[i]);
+            if (i < demo.swapchain_count) {
+                demo.swapchains[i].current_submission_index = 0;
+                demo_prepare_swapchain(&demo, &demo.swapchains[i]);
+            }
+        }
+    } else {
+        /* Default: VK[0] first, then D3D12 device, then interleave VK[1+] with D3D12 */
+        demo.swapchains[0].current_submission_index = 0;
+        demo_prepare_swapchain(&demo, &demo.swapchains[0]);
+
+        if (demo.d3d12_count > 0)
+            d3d12_create_device(&demo);
+
+        uint32_t vk_rem  = demo.swapchain_count > 1 ? demo.swapchain_count - 1 : 0;
+        uint32_t max_rem = vk_rem > demo.d3d12_count ? vk_rem : demo.d3d12_count;
+        for (uint32_t i = 0; i < max_rem; i++) {
+            if (i < vk_rem) {
+                demo.swapchains[i + 1].current_submission_index = 0;
+                demo_prepare_swapchain(&demo, &demo.swapchains[i + 1]);
+            }
+            if (i < demo.d3d12_count)
+                d3d12_create_swapchain(&demo, &demo.d3d12_swapchains[i]);
+        }
+    }
+
     // Initialise the critical sections that serialise shared queue and device access across render threads.
     InitializeCriticalSection(&demo.queue_cs);
     InitializeCriticalSection(&demo.device_cs);
@@ -5473,6 +5981,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
         if (!demo.swapchains[i].thread_handle) {
             struct demo *tmp = &demo; struct demo *demo = tmp;
             ERR_EXIT("CreateThread failed for swapchain render thread", "Thread Error");
+        }
+    }
+
+    /* Spawn one render thread per D3D12 swapchain */
+    for (uint32_t i = 0; i < demo.d3d12_count; i++) {
+        demo.d3d12_swapchains[i].thread_handle =
+            CreateThread(NULL, 0, d3d12_swapchain_render_thread, &demo.d3d12_swapchains[i], 0, NULL);
+        if (!demo.d3d12_swapchains[i].thread_handle) {
+            struct demo *tmp = &demo; struct demo *demo = tmp;
+            ERR_EXIT("CreateThread failed for D3D12 render thread", "Thread Error");
         }
     }
 
@@ -5507,9 +6025,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR pCmdLine,
             demo.swapchains[i].thread_handle = NULL;
         }
     }
+    for (uint32_t i = 0; i < demo.d3d12_count; i++) {
+        if (demo.d3d12_swapchains[i].thread_handle) {
+            WaitForSingleObject(demo.d3d12_swapchains[i].thread_handle, INFINITE);
+            CloseHandle(demo.d3d12_swapchains[i].thread_handle);
+            demo.d3d12_swapchains[i].thread_handle = NULL;
+        }
+    }
 
     DeleteCriticalSection(&demo.queue_cs);
     DeleteCriticalSection(&demo.device_cs);
+    if (demo.d3d12_count > 0) d3d12_cleanup(&demo);
     demo_cleanup(&demo);
 
     return (int)msg.wParam;
