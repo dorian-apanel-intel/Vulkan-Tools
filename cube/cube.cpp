@@ -327,6 +327,10 @@ struct SwapchainImageResources {
     vk::Framebuffer framebuffer;
     vk::Semaphore draw_complete_semaphore;
     vk::Semaphore image_ownership_semaphore;
+    // Intermediate render target - swapchain does NOT have COLOR_ATTACHMENT_BIT
+    vk::Image rt_image;
+    vk::DeviceMemory rt_mem;
+    vk::ImageView rt_view;
 };
 
 struct Demo {
@@ -750,7 +754,10 @@ void Demo::cleanup() {
 
     for (auto &swapchain_resource : swapchain_resources) {
         device.destroyFramebuffer(swapchain_resource.framebuffer);
-        device.destroyImageView(swapchain_resource.view);
+        // swapchain_resource.view is null (swapchain has TRANSFER_DST only, no view created)
+        device.destroyImageView(swapchain_resource.rt_view);
+        device.destroyImage(swapchain_resource.rt_image);
+        device.freeMemory(swapchain_resource.rt_mem);
         device.destroySemaphore(swapchain_resource.draw_complete_semaphore);
         if (separate_present_queue) {
             device.destroySemaphore(swapchain_resource.image_ownership_semaphore);
@@ -1009,9 +1016,50 @@ void Demo::draw_build_cmd(const SubmissionResources &submission_resource, const 
 
     commandBuffer.setScissor(0, vk::Rect2D(vk::Offset2D{}, vk::Extent2D(width, height)));
     commandBuffer.draw(12 * 3, 1, 0, 0);
-    // Note that ending the renderpass changes the image's layout from
-    // COLOR_ATTACHMENT_OPTIMAL to PRESENT_SRC_KHR
+    // Ending the renderpass transitions rt_image to TRANSFER_SRC_OPTIMAL (via finalLayout).
+    // The subpass dependency ensures color writes are visible to subsequent transfer reads.
     commandBuffer.endRenderPass();
+
+    // Transition swapchain image UNDEFINED -> TRANSFER_DST_OPTIMAL for the blit destination.
+    // oldLayout=UNDEFINED because swapchain was created without COLOR_ATTACHMENT_BIT - we
+    // never render into it directly, so we don't care about its previous contents.
+    // srcStageMask must include eColorAttachmentOutput so the barrier chains after the
+    // semaphore wait (which fires at eColorAttachmentOutput) and avoids WAR on the present read.
+    auto const sc_subresource = vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+    commandBuffer.pipelineBarrier(
+        vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eTransfer, {}, {}, {},
+        vk::ImageMemoryBarrier()
+            .setSrcAccessMask({})
+            .setDstAccessMask(vk::AccessFlagBits::eTransferWrite)
+            .setOldLayout(vk::ImageLayout::eUndefined)
+            .setNewLayout(vk::ImageLayout::eTransferDstOptimal)
+            .setSrcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+            .setDstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+            .setImage(swapchain_image_resource.image)
+            .setSubresourceRange(sc_subresource));
+
+    // Blit rt_image (TRANSFER_SRC_OPTIMAL) -> swapchain image (TRANSFER_DST_OPTIMAL)
+    auto const blit_region = vk::ImageBlit()
+                                 .setSrcSubresource({vk::ImageAspectFlagBits::eColor, 0, 0, 1})
+                                 .setSrcOffsets({vk::Offset3D{0, 0, 0}, vk::Offset3D{static_cast<int32_t>(width), static_cast<int32_t>(height), 1}})
+                                 .setDstSubresource({vk::ImageAspectFlagBits::eColor, 0, 0, 1})
+                                 .setDstOffsets({vk::Offset3D{0, 0, 0}, vk::Offset3D{static_cast<int32_t>(width), static_cast<int32_t>(height), 1}});
+    commandBuffer.blitImage(swapchain_image_resource.rt_image, vk::ImageLayout::eTransferSrcOptimal,
+                            swapchain_image_resource.image, vk::ImageLayout::eTransferDstOptimal, blit_region,
+                            vk::Filter::eNearest);
+
+    // Transition swapchain image TRANSFER_DST_OPTIMAL -> PRESENT_SRC_KHR
+    commandBuffer.pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eBottomOfPipe, {}, {}, {},
+        vk::ImageMemoryBarrier()
+            .setSrcAccessMask(vk::AccessFlagBits::eTransferWrite)
+            .setDstAccessMask({})
+            .setOldLayout(vk::ImageLayout::eTransferDstOptimal)
+            .setNewLayout(vk::ImageLayout::ePresentSrcKHR)
+            .setSrcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+            .setDstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+            .setImage(swapchain_image_resource.image)
+            .setSubresourceRange(sc_subresource));
 
     if (separate_present_queue) {
         // We have to transfer ownership from the graphics queue family to
@@ -2329,7 +2377,8 @@ void Demo::prepare_swapchain() {
                                                           .setImageColorSpace(color_space)
                                                           .setImageExtent({swapchainExtent.width, swapchainExtent.height})
                                                           .setImageArrayLayers(1)
-                                                          .setImageUsage(vk::ImageUsageFlagBits::eColorAttachment)
+                                                          // No COLOR_ATTACHMENT_BIT - swapchain is only a copy destination
+                                                          .setImageUsage(vk::ImageUsageFlagBits::eTransferDst)
                                                           .setImageSharingMode(vk::SharingMode::eExclusive)
                                                           .setPreTransform(preTransform)
                                                           .setCompositeAlpha(compositeAlpha)
@@ -2354,18 +2403,47 @@ void Demo::prepare_swapchain() {
     swapchain_resources.resize(swapchain_images_return.value.size());
 
     for (uint32_t i = 0; i < swapchain_resources.size(); ++i) {
-        auto color_image_view = vk::ImageViewCreateInfo()
-                                    .setViewType(vk::ImageViewType::e2D)
-                                    .setFormat(format)
-                                    .setSubresourceRange(vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1));
-
         swapchain_resources[i].image = swapchain_images_return.value[i];
+        // swapchain_resources[i].view intentionally left null - swapchain created with TRANSFER_DST
+        // only so vkCreateImageView on it would violate VUID-VkImageViewCreateInfo-image-04441.
+        // We render to rt_image instead and blit to the swapchain image.
 
-        color_image_view.image = swapchain_resources[i].image;
+        // Create intermediate render target image (has COLOR_ATTACHMENT_BIT, no swapchain constraints)
+        auto rt_image_ci = vk::ImageCreateInfo()
+                               .setImageType(vk::ImageType::e2D)
+                               .setFormat(format)
+                               .setExtent({swapchainExtent.width, swapchainExtent.height, 1})
+                               .setMipLevels(1)
+                               .setArrayLayers(1)
+                               .setSamples(vk::SampleCountFlagBits::e1)
+                               .setTiling(vk::ImageTiling::eOptimal)
+                               .setUsage(vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc)
+                               .setSharingMode(vk::SharingMode::eExclusive)
+                               .setInitialLayout(vk::ImageLayout::eUndefined);
+        auto rt_image_result = device.createImage(rt_image_ci);
+        VERIFY(rt_image_result.result == vk::Result::eSuccess);
+        swapchain_resources[i].rt_image = rt_image_result.value;
 
-        auto image_view_return = device.createImageView(color_image_view);
-        VERIFY(image_view_return.result == vk::Result::eSuccess);
-        swapchain_resources[i].view = image_view_return.value;
+        vk::MemoryRequirements rt_mem_reqs;
+        device.getImageMemoryRequirements(swapchain_resources[i].rt_image, &rt_mem_reqs);
+        auto rt_mem_alloc = vk::MemoryAllocateInfo().setAllocationSize(rt_mem_reqs.size);
+        auto pass = memory_type_from_properties(rt_mem_reqs.memoryTypeBits, vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                rt_mem_alloc.memoryTypeIndex);
+        VERIFY(pass);
+        auto rt_mem_result = device.allocateMemory(rt_mem_alloc);
+        VERIFY(rt_mem_result.result == vk::Result::eSuccess);
+        swapchain_resources[i].rt_mem = rt_mem_result.value;
+        auto bind_result = device.bindImageMemory(swapchain_resources[i].rt_image, swapchain_resources[i].rt_mem, 0);
+        VERIFY(bind_result == vk::Result::eSuccess);
+
+        auto rt_view_ci = vk::ImageViewCreateInfo()
+                              .setImage(swapchain_resources[i].rt_image)
+                              .setViewType(vk::ImageViewType::e2D)
+                              .setFormat(format)
+                              .setSubresourceRange(vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1));
+        auto rt_view_result = device.createImageView(rt_view_ci);
+        VERIFY(rt_view_result.result == vk::Result::eSuccess);
+        swapchain_resources[i].rt_view = rt_view_result.value;
     }
 
     // Create semaphores to synchronize acquiring presentable buffers before
@@ -2565,7 +2643,7 @@ void Demo::prepare_framebuffers() {
     attachments[1] = depth.view;
 
     for (auto &swapchain_image_resource : swapchain_resources) {
-        attachments[0] = swapchain_image_resource.view;
+        attachments[0] = swapchain_image_resource.rt_view;  // render to intermediate image, not the swapchain
         auto const framebuffer_return = device.createFramebuffer(vk::FramebufferCreateInfo()
                                                                      .setRenderPass(render_pass)
                                                                      .setAttachments(attachments)
@@ -2694,7 +2772,8 @@ void Demo::prepare_render_pass() {
             .setStencilLoadOp(vk::AttachmentLoadOp::eDontCare)
             .setStencilStoreOp(vk::AttachmentStoreOp::eDontCare)
             .setInitialLayout(vk::ImageLayout::eUndefined)
-            .setFinalLayout(vk::ImageLayout::ePresentSrcKHR),
+            // Transition to TRANSFER_SRC_OPTIMAL so we can blit to the swapchain image
+            .setFinalLayout(vk::ImageLayout::eTransferSrcOptimal),
         vk::AttachmentDescription()
             .setFormat(depth.format)
             .setSamples(vk::SampleCountFlagBits::e1)
@@ -2716,7 +2795,7 @@ void Demo::prepare_render_pass() {
                              .setPDepthStencilAttachment(&depth_reference);
 
     vk::PipelineStageFlags stages = vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests;
-    std::array<vk::SubpassDependency, 2> const dependencies = {
+    std::array<vk::SubpassDependency, 3> const dependencies = {
         vk::SubpassDependency()  // Depth buffer is shared between swapchain images
             .setSrcSubpass(VK_SUBPASS_EXTERNAL)
             .setDstSubpass(0)
@@ -2725,13 +2804,21 @@ void Demo::prepare_render_pass() {
             .setSrcAccessMask(vk::AccessFlagBits::eDepthStencilAttachmentWrite)
             .setDstAccessMask(vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite)
             .setDependencyFlags(vk::DependencyFlags()),
-        vk::SubpassDependency()  // Image layout transition
+        vk::SubpassDependency()  // Image layout transition at start
             .setSrcSubpass(VK_SUBPASS_EXTERNAL)
             .setDstSubpass(0)
             .setSrcStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput)
             .setDstStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput)
             .setSrcAccessMask(vk::AccessFlagBits())
             .setDstAccessMask(vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eColorAttachmentRead)
+            .setDependencyFlags(vk::DependencyFlags()),
+        vk::SubpassDependency()  // Make rt_image writes visible to subsequent blit (transfer src)
+            .setSrcSubpass(0)
+            .setDstSubpass(VK_SUBPASS_EXTERNAL)
+            .setSrcStageMask(vk::PipelineStageFlagBits::eColorAttachmentOutput)
+            .setDstStageMask(vk::PipelineStageFlagBits::eTransfer)
+            .setSrcAccessMask(vk::AccessFlagBits::eColorAttachmentWrite)
+            .setDstAccessMask(vk::AccessFlagBits::eTransferRead)
             .setDependencyFlags(vk::DependencyFlags()),
     };
 
@@ -2975,7 +3062,10 @@ void Demo::resize() {
 
         for (auto &swapchain_resource : swapchain_resources) {
             device.destroyFramebuffer(swapchain_resource.framebuffer);
-            device.destroyImageView(swapchain_resource.view);
+            // swapchain_resource.view is null (swapchain has TRANSFER_DST only, no view created)
+            device.destroyImageView(swapchain_resource.rt_view);
+            device.destroyImage(swapchain_resource.rt_image);
+            device.freeMemory(swapchain_resource.rt_mem);
             device.destroySemaphore(swapchain_resource.draw_complete_semaphore);
             if (separate_present_queue) {
                 device.destroySemaphore(swapchain_resource.image_ownership_semaphore);
